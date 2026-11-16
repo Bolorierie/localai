@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChatHeader } from "@/components/ChatHeader";
 import { ChatInput } from "@/components/ChatInput";
 import { ChatWindow } from "@/components/ChatWindow";
@@ -8,12 +8,13 @@ import { Home } from "@/components/Home";
 import { PhotosPage } from "@/components/PhotosPage";
 import { SettingsDialog } from "@/components/SettingsDialog";
 import { Sidebar } from "@/components/Sidebar";
+import { WorkshopPage } from "@/components/WorkshopPage";
 import { useAiSettings } from "@/hooks/useAiSettings";
 import { useChat } from "@/hooks/useChat";
 import { useHealth } from "@/hooks/useHealth";
 import { formatModel } from "@/lib/format";
 
-type View = "chat" | "photos";
+type View = "chat" | "photos" | "workshop";
 
 export default function Page() {
   const health = useHealth();
@@ -22,6 +23,21 @@ export default function Page() {
   const [view, setView] = useState<View>("chat");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+
+  // Links like /?view=photos or /?chat=latest (the Workshop's screenshots use them).
+  const wantsLatestChat = useRef(false);
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const wanted = params.get("view");
+    if (wanted === "photos" || wanted === "workshop") setView(wanted);
+    wantsLatestChat.current = params.get("chat") === "latest";
+  }, []);
+  useEffect(() => {
+    if (wantsLatestChat.current && chat.conversations.length > 0) {
+      wantsLatestChat.current = false;
+      chat.select(chat.conversations[0].id);
+    }
+  }, [chat]);
 
   const model = ai.models?.current.label ?? health.label ?? formatModel(health.model);
   const local = ai.models?.current.local ?? health.local;
@@ -35,7 +51,13 @@ export default function Page() {
   };
 
   const title =
-    view === "photos" ? "Photos" : showHome ? "Home" : (chat.activeConversation?.name ?? "New chat");
+    view === "photos"
+      ? "Photos"
+      : view === "workshop"
+        ? "Workshop"
+        : showHome
+          ? "Home"
+          : (chat.activeConversation?.name ?? "New chat");
 
   return (
     <div className="flex h-dvh overflow-hidden">
@@ -61,6 +83,10 @@ export default function Page() {
           setView("photos");
           setSidebarOpen(false);
         }}
+        onOpenWorkshop={() => {
+          setView("workshop");
+          setSidebarOpen(false);
+        }}
         onRetryList={chat.retryConversations}
         onOpenSettings={() => {
           setSidebarOpen(false);
@@ -72,6 +98,8 @@ export default function Page() {
         <ChatHeader title={title} model={model} local={local} ai={ai} onOpenSidebar={() => setSidebarOpen(true)} />
         {view === "photos" ? (
           <PhotosPage />
+        ) : view === "workshop" ? (
+          <WorkshopPage model={model} local={local} />
         ) : showHome ? (
           <Home
             model={model}

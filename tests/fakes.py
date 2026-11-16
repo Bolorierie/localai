@@ -11,8 +11,8 @@ class FakeOllama:
     def queue(self, *replies):
         self.replies.extend(replies)
 
-    def __call__(self, messages, tools=None, model=None):
-        self.requests.append({"messages": list(messages), "tools": tools, "model": model})
+    def __call__(self, messages, tools=None, model=None, options=None):
+        self.requests.append({"messages": list(messages), "tools": tools, "model": model, "options": options})
         return self._stream(self.replies.pop(0))
 
     async def _stream(self, reply):

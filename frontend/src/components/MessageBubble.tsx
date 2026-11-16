@@ -2,19 +2,16 @@ import { CircleAlert, Cpu, RefreshCw } from "lucide-react";
 import { formatTime } from "@/lib/format";
 import { stepView } from "@/lib/live";
 import { uniquePhotos } from "@/lib/photos";
+import { splitThinking } from "@/lib/thinking";
 import type { ActionDecision, UiMessage } from "@/lib/types";
 import { ActionCard } from "./ActionCard";
 import { CopyButton } from "./CopyButton";
+import { Linkify } from "./Linkify";
 import { Markdown } from "./Markdown";
 import { PhotoGrid } from "./PhotoGrid";
+import { Reasoning } from "./Reasoning";
 import { Sources } from "./Sources";
 import { StepList } from "./StepList";
-
-/** Some Qwen3 builds put reasoning in <think> tags inside the content. */
-function splitThinking(text: string): { thinking: string | null; answer: string } {
-  const match = text.match(/^\s*<think>([\s\S]*?)<\/think>\s*/);
-  return match ? { thinking: match[1].trim(), answer: text.slice(match[0].length) } : { thinking: null, answer: text };
-}
 
 interface Props {
   message: UiMessage;
@@ -30,7 +27,7 @@ export function MessageBubble({ message, disabled, onRetry, onDecide }: Props) {
     return (
       <div className="flex flex-col items-end gap-1">
         <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-lg rounded-br-sm bg-raised px-3.5 py-2.5 text-[0.9375rem] leading-relaxed">
-          {message.content}
+          <Linkify text={message.content} />
         </div>
         <div className="flex items-center gap-2 text-xs text-mute">
           {message.delivery === "sending" && <span>Sending…</span>}
@@ -67,12 +64,7 @@ export function MessageBubble({ message, disabled, onRetry, onDecide }: Props) {
       </span>
       <div className="min-w-0 flex-1">
         <StepList steps={message.steps.map(stepView)} />
-        {thinking && (
-          <details className="mb-2 text-sm text-mute">
-            <summary className="cursor-pointer select-none">Reasoning</summary>
-            <p className="mt-2 whitespace-pre-wrap border-l border-line pl-3">{thinking}</p>
-          </details>
-        )}
+        {thinking && <Reasoning text={thinking} done />}
         <Markdown>{answer}</Markdown>
         <PhotoGrid photos={photos} compact />
         <Sources steps={message.steps} />

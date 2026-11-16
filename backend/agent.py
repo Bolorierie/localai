@@ -112,12 +112,30 @@ def step_record(step: Step) -> dict[str, Any]:
     return record
 
 
-_THINK_BLOCK = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL)
+_THINK_BLOCK = re.compile(r"^\s*<think>(.*?)</think>\s*", re.DOTALL)
+
+
+def split_thinking(text: str) -> tuple[str, str]:
+    """
+    (reasoning, answer). Qwen models can put their reasoning in the reply text in three ways:
+    "<think>…</think> answer", "… </think> answer" (the opening tag was part of the prompt),
+    or "<think>…" that never closes (it only reasoned). Text without these is all answer.
+    """
+    match = _THINK_BLOCK.match(text)
+    if match:
+        return match.group(1).strip(), text[match.end():]
+    if "</think>" in text and "<think>" not in text:
+        before, _, after = text.partition("</think>")
+        return before.strip(), after.lstrip()
+    stripped = text.lstrip()
+    if stripped.startswith("<think>") and "</think>" not in stripped:
+        return stripped[len("<think>"):].strip(), ""
+    return "", text
 
 
 def strip_thinking(text: str) -> str:
-    """Saved answers may start with <think>…</think>; the model should not see old reasoning."""
-    return _THINK_BLOCK.sub("", text, count=1)
+    """The answer part only: the model should not see its old reasoning again."""
+    return split_thinking(text)[1]
 
 
 def current_choice() -> tuple[str, str]:
@@ -134,7 +152,11 @@ def current_choice() -> tuple[str, str]:
 
 
 async def model_stream(
-    provider: str, model: str, messages: list[dict[str, Any]], tools: list[dict] | None = None
+    provider: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict] | None = None,
+    options: dict[str, Any] | None = None,
 ) -> AsyncIterator[tuple[str, Any]]:
     """One model call with the chosen provider; the same pieces as ollama_stream."""
     if provider == "gemini":
@@ -150,6 +172,10 @@ async def model_stream(
             raise providers.ProviderError("Gemini took too long to answer. Try again.")
         except httpx.RequestError:
             raise providers.ProviderError("Could not reach Google. Check the internet connection.")
+        return
+    if options:
+        async for item in ollama_stream(messages, tools, model=model, options=options):
+            yield item
         return
     async for item in ollama_stream(messages, tools, model=model):
         yield item
@@ -168,15 +194,21 @@ async def list_ollama_models() -> list[dict[str, Any]]:
 
 
 async def ollama_stream(
-    messages: list[dict[str, Any]], tools: list[dict] | None = None, model: str | None = None
+    messages: list[dict[str, Any]],
+    tools: list[dict] | None = None,
+    model: str | None = None,
+    options: dict[str, Any] | None = None,
 ) -> AsyncIterator[tuple[str, Any]]:
     """
     Stream one /api/chat call. Yields ("content", text) and ("thinking", text)
     pieces as they arrive, then ("message", full_message) once at the end.
+    options: Ollama model options, e.g. {"num_ctx": 16384} for long Workshop runs.
     """
     global _send_think
     model = model or MODEL
     payload: dict[str, Any] = {"model": model, "messages": messages, "stream": True}
+    if options:
+        payload["options"] = options
     if tools:
         payload["tools"] = tools
 
@@ -278,21 +310,22 @@ async def stream_turn(history: list[dict[str, str]]) -> AsyncIterator[dict[str, 
             raise ValueError("Ollama sent no message")
 
         tool_calls = (reply_message.get("tool_calls") or []) if offer_tools else []
+        inline_reasoning, content = split_thinking(text_of(reply_message))
         if not tool_calls:
-            content = text_of(reply_message)
             if not content.strip():
                 if not steps:
                     raise ValueError("Empty assistant response")
                 content = steps[-1].output  # the model said nothing after its last tool
-            reasoning = text_of(reply_message, "thinking").strip()
+            # Saved as "<think>reasoning</think>\n\nanswer"; the app shows the reasoning collapsed.
+            reasoning = "\n\n".join(r for r in (text_of(reply_message, "thinking").strip(), inline_reasoning) if r)
             if reasoning:
-                content = f"<think>{reasoning}</think>\n\n{content}"
+                content = f"<think>{reasoning}</think>\n\n{content.lstrip()}"
             yield {"type": "reply", "reply": AgentReply(content=content, steps=steps)}
             return
 
         messages.append({
             "role": "assistant",
-            "content": text_of(reply_message),
+            "content": content,
             "tool_calls": tool_calls,
         })
 

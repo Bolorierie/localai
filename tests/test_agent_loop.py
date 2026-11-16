@@ -135,6 +135,44 @@ def test_old_reasoning_is_not_sent_back_to_the_model(client, conversation, ollam
     assert assistant_turns == ["Answer"]
 
 
+@pytest.mark.parametrize(
+    ("text", "reasoning", "answer"),
+    [
+        ("<think>plan it</think>\n\nThe answer", "plan it", "The answer"),
+        ("  <think>\nplan it\n</think>The answer", "plan it", "The answer"),
+        ("plan it\n</think>\n\nThe answer", "plan it", "The answer"),  # opening tag was in the prompt
+        ("<think>still planning", "still planning", ""),  # never closed
+        ("Just an answer", "", "Just an answer"),
+        ("Use <think> tags like this", "", "Use <think> tags like this"),
+    ],
+)
+def test_split_thinking(text, reasoning, answer):
+    assert agent.split_thinking(text) == (reasoning, answer)
+
+
+def test_reasoning_in_the_reply_text_is_folded_and_not_sent_back(client, conversation, ollama):
+    ollama.queue(text_reply("Let me work this out step by step.\n</think>\n\nIt is 42."))
+    first = send(client, conversation, "Question").json()
+    assert first["content"] == "<think>Let me work this out step by step.</think>\n\nIt is 42."
+
+    ollama.queue(text_reply("Sure."))
+    send(client, conversation, "Thanks")
+    assistant_turns = [m["content"] for m in ollama.requests[1]["messages"] if m["role"] == "assistant"]
+    assert assistant_turns == ["It is 42."]
+
+
+def test_reasoning_before_a_tool_call_is_not_sent_back(client, conversation, ollama, files):
+    ollama.queue(
+        {**tool_reply("find_duplicate_files", directory=str(files)), "content": "<think>which tool?</think>"},
+        text_reply("One duplicate."),
+    )
+
+    send(client, conversation, "Duplicates?")
+
+    tool_round = ollama.requests[1]["messages"][-2]
+    assert tool_round["role"] == "assistant" and tool_round["content"] == ""
+
+
 # --------------------------------------------------
 # Streaming endpoint
 # --------------------------------------------------

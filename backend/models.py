@@ -128,6 +128,34 @@ class Action(Base):
     )
 
 
+class WorkshopTask(Base):
+    """A change the assistant makes to its own app in a sandbox, for the user to deploy or discard."""
+
+    __tablename__ = "workshop_tasks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    request: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str] = mapped_column(String, nullable=False)
+    # running, checking, ready, failed, stopped, deployed, rolled_back, discarded
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="running")
+    provider: Mapped[str | None] = mapped_column(String, nullable=True)
+    model: Mapped[str | None] = mapped_column(String, nullable=True)
+    branch: Mapped[str | None] = mapped_column(String, nullable=True)
+    sandbox_path: Mapped[str | None] = mapped_column(String, nullable=True)
+    base_commit: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    result_commit: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    merge_commit: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    deployed_from: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    steps: Mapped[str] = mapped_column(Text, nullable=False, default="[]")  # JSON list
+    checks: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON
+    screenshots: Mapped[str] = mapped_column(Text, nullable=False, default="[]")  # JSON list
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    deployed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class AppSetting(Base):
     """One user setting, stored as JSON (see settings.py for the list)."""
 

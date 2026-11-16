@@ -1,4 +1,4 @@
-import { Cpu, Images, Plus, Settings, X } from "lucide-react";
+import { Cpu, Hammer, Images, Plus, Settings, X } from "lucide-react";
 import type { Connection, Conversation } from "@/lib/types";
 import { ConnectionStatus } from "./ConnectionStatus";
 import { ConversationList } from "./ConversationList";
@@ -10,17 +10,18 @@ interface Props {
   listStatus: "loading" | "ready" | "error";
   listError: string | null;
   activeId: number | null;
-  view: "chat" | "photos";
+  view: "chat" | "photos" | "workshop";
   connection: Connection;
   onSelect: (id: number) => void;
   onNewChat: () => void;
   onOpenPhotos: () => void;
+  onOpenWorkshop: () => void;
   onRetryList: () => void;
   onOpenSettings: () => void;
 }
 
 export function Sidebar(props: Props) {
-  const { open, onClose, onSelect, onNewChat, onOpenPhotos, onOpenSettings, view } = props;
+  const { open, onClose, onSelect, onNewChat, onOpenPhotos, onOpenWorkshop, onOpenSettings, view } = props;
 
   return (
     <>
@@ -71,6 +72,17 @@ export function Sidebar(props: Props) {
           >
             <Images size={16} className="text-ok" aria-hidden="true" />
             Photos
+          </button>
+          <button
+            type="button"
+            onClick={onOpenWorkshop}
+            aria-current={view === "workshop" ? "page" : undefined}
+            className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors ${
+              view === "workshop" ? "bg-raised text-ink" : "text-mute hover:bg-raised hover:text-ink"
+            }`}
+          >
+            <Hammer size={16} className="text-warn" aria-hidden="true" />
+            Workshop
           </button>
         </div>
 

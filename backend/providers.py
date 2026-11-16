@@ -99,6 +99,13 @@ def to_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 })
                 pending.append(call_id)
             converted.append({"role": "assistant", "content": message.get("content") or None, "tool_calls": calls})
+        elif message.get("images"):  # screenshots for the model to look at
+            parts: list[dict[str, Any]] = [{"type": "text", "text": str(message.get("content", ""))}]
+            parts += [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}}
+                for image in message["images"]
+            ]
+            converted.append({"role": role, "content": parts})
         else:
             converted.append({"role": role, "content": str(message.get("content", ""))})
     close_pending()
