@@ -12,6 +12,8 @@
   --color-danger: #e5766f;
   --color-ok: #62b78a;
   --color-warn: #d4a24a;
+  --color-violet: #a48be0;
+  --color-teal: #5bb8b0;
   --font-sans: "Inter", ui-sans-serif, system-ui, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
 }

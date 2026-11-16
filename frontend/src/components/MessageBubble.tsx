@@ -1,8 +1,14 @@
 import { CircleAlert, Cpu, RefreshCw } from "lucide-react";
 import { formatTime } from "@/lib/format";
-import type { UiMessage } from "@/lib/types";
+import { stepView } from "@/lib/live";
+import { uniquePhotos } from "@/lib/photos";
+import type { ActionDecision, UiMessage } from "@/lib/types";
+import { ActionCard } from "./ActionCard";
 import { CopyButton } from "./CopyButton";
 import { Markdown } from "./Markdown";
+import { PhotoGrid } from "./PhotoGrid";
+import { Sources } from "./Sources";
+import { StepList } from "./StepList";
 
 /** Some Qwen3 builds put reasoning in <think> tags inside the content. */
 function splitThinking(text: string): { thinking: string | null; answer: string } {
@@ -14,9 +20,10 @@ interface Props {
   message: UiMessage;
   disabled: boolean;
   onRetry: (message: UiMessage) => void;
+  onDecide: (message: UiMessage, decision: ActionDecision) => void;
 }
 
-export function MessageBubble({ message, disabled, onRetry }: Props) {
+export function MessageBubble({ message, disabled, onRetry, onDecide }: Props) {
   const time = formatTime(message.created_at);
 
   if (message.role === "user") {
@@ -51,6 +58,7 @@ export function MessageBubble({ message, disabled, onRetry }: Props) {
   }
 
   const { thinking, answer } = splitThinking(message.content);
+  const photos = uniquePhotos(message.steps.flatMap((step) => step.photos));
 
   return (
     <div className="flex gap-3">
@@ -58,6 +66,7 @@ export function MessageBubble({ message, disabled, onRetry }: Props) {
         <Cpu size={14} aria-hidden="true" />
       </span>
       <div className="min-w-0 flex-1">
+        <StepList steps={message.steps.map(stepView)} />
         {thinking && (
           <details className="mb-2 text-sm text-mute">
             <summary className="cursor-pointer select-none">Reasoning</summary>
@@ -65,6 +74,15 @@ export function MessageBubble({ message, disabled, onRetry }: Props) {
           </details>
         )}
         <Markdown>{answer}</Markdown>
+        <PhotoGrid photos={photos} compact />
+        <Sources steps={message.steps} />
+        {message.action && (
+          <ActionCard
+            action={message.action}
+            deciding={message.deciding}
+            onDecide={(decision) => onDecide(message, decision)}
+          />
+        )}
         <div className="mt-2 flex items-center gap-1 text-xs text-mute">
           <span className="mr-1">{time}</span>
           <CopyButton text={answer} label="Copy response" showLabel />

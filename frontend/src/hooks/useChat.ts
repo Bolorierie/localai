@@ -4,14 +4,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
   createConversation,
+  decideAction,
   describeError,
   isOllamaFailure,
   listConversations,
   listMessages,
-  sendMessage,
+  streamMessage,
 } from "@/lib/api";
 import { deriveName } from "@/lib/format";
-import type { Conversation, Message, UiMessage } from "@/lib/types";
+import { applyStreamEvent, emptyLive } from "@/lib/live";
+import type { ActionDecision, Conversation, LiveReply, Message, UiMessage } from "@/lib/types";
 
 /** Thread slot used for a chat that has no server-side conversation yet. */
 export const NEW_CHAT = 0;
@@ -21,9 +23,11 @@ export interface Thread {
   load: "loading" | "ready" | "error";
   sending: boolean;
   error: string | null;
+  /** The reply being written right now, if any. */
+  live: LiveReply | null;
 }
 
-const emptyThread = (): Thread => ({ messages: [], load: "ready", sending: false, error: null });
+const emptyThread = (): Thread => ({ messages: [], load: "ready", sending: false, error: null, live: null });
 
 const fromServer = (m: Message): UiMessage => ({
   key: `srv-${m.id}`,
@@ -32,6 +36,8 @@ const fromServer = (m: Message): UiMessage => ({
   content: m.content,
   created_at: m.created_at,
   delivery: "sent",
+  action: m.action,
+  steps: m.steps,
 });
 
 interface HealthControls {
@@ -49,6 +55,9 @@ export function useChat(health: HealthControls) {
   const [threads, setThreads] = useState<Record<number, Thread>>({});
   const [drafts, setDrafts] = useState<Record<number, string>>({});
   const busy = useRef(new Set<number>());
+  const deciding = useRef(new Set<number>());
+  // Stop controllers for replies in progress, keyed by thread slot.
+  const stoppers = useRef(new Map<number, AbortController>());
   const seq = useRef(0);
 
   const patch = useCallback((id: number, update: (thread: Thread) => Thread) => {
@@ -127,14 +136,20 @@ export function useChat(health: HealthControls) {
           content,
           created_at: new Date().toISOString(),
           delivery: "sending",
+          action: null,
+          steps: [],
         };
 
     patch(slot, (t) => ({
       ...t,
       error: null,
       sending: true,
+      live: emptyLive(),
       messages: failed ? t.messages.map((m) => (m.key === key ? optimistic : m)) : [...t.messages, optimistic],
     }));
+
+    const stopper = new AbortController();
+    stoppers.current.set(slot, stopper);
 
     let target = slot;
     try {
@@ -150,12 +165,21 @@ export function useChat(health: HealthControls) {
         }));
         setDrafts((d) => ({ ...d, [target]: d[NEW_CHAT] ?? "", [NEW_CHAT]: "" }));
         setActiveId((current) => (current === null ? target : current));
+        stoppers.current.set(target, stopper);
       }
+      if (stopper.signal.aborted) throw new ApiError("stopped", "Stopped.");
 
-      const reply = await sendMessage(target, content);
+      const replyTarget = target;
+      const reply = await streamMessage(
+        replyTarget,
+        content,
+        (event) => patch(replyTarget, (t) => ({ ...t, live: applyStreamEvent(t.live ?? emptyLive(), event) })),
+        stopper.signal,
+      );
       patch(target, (t) => ({
         ...t,
         sending: false,
+        live: null,
         error: null,
         messages: [...t.messages.map((m) => (m.key === key ? { ...m, delivery: "sent" as const } : m)), fromServer(reply)],
       }));
@@ -165,6 +189,7 @@ export function useChat(health: HealthControls) {
       patch(target, (t) => ({
         ...t,
         sending: false,
+        live: null,
         error: describeError(error),
         messages: t.messages.map((m) => (m.key === key ? { ...m, delivery: "failed" as const } : m)),
       }));
@@ -173,6 +198,46 @@ export function useChat(health: HealthControls) {
     } finally {
       busy.current.delete(slot);
       busy.current.delete(target);
+      stoppers.current.delete(slot);
+      stoppers.current.delete(target);
+    }
+  };
+
+  /** Stops the reply being written in the open chat. Nothing from it is saved. */
+  const stop = () => stoppers.current.get(activeId ?? NEW_CHAT)?.abort();
+
+  /** Approve or cancel the action proposed in `message`. Nothing runs until the user approves. */
+  const decide = async (message: UiMessage, decision: ActionDecision) => {
+    const conversationId = activeId;
+    const action = message.action;
+    if (conversationId === null || !action || action.status !== "pending") return;
+    if (deciding.current.has(action.id)) return;
+    deciding.current.add(action.id);
+
+    const setDeciding = (value: ActionDecision | undefined) =>
+      patch(conversationId, (t) => ({
+        ...t,
+        messages: t.messages.map((m) => (m.key === message.key ? { ...m, deciding: value } : m)),
+      }));
+
+    setDeciding(decision);
+    patch(conversationId, (t) => ({ ...t, error: null }));
+    try {
+      const outcome = await decideAction(action.id, decision);
+      patch(conversationId, (t) => ({
+        ...t,
+        messages: [
+          ...t.messages.map((m) => (m.key === message.key ? { ...m, deciding: undefined, action: outcome.action } : m)),
+          fromServer(outcome.message),
+        ],
+      }));
+    } catch (error) {
+      setDeciding(undefined);
+      patch(conversationId, (t) => ({ ...t, error: describeError(error) }));
+      // Someone else (another tab, a double click) already handled it: show the real state.
+      if (error instanceof ApiError && error.status === 409) void loadMessages(conversationId);
+    } finally {
+      deciding.current.delete(action.id);
     }
   };
 
@@ -192,5 +257,7 @@ export function useChat(health: HealthControls) {
     reloadActive,
     send,
     retry: (message: UiMessage) => send(message.content),
+    stop,
+    decide,
   };
 }

@@ -3,21 +3,23 @@
 import { ArrowDown, CircleAlert, Cpu, LoaderCircle } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { Thread } from "@/hooks/useChat";
-import type { UiMessage } from "@/lib/types";
-import { LoadingIndicator } from "./LoadingIndicator";
+import type { ActionDecision, UiMessage } from "@/lib/types";
 import { MessageBubble } from "./MessageBubble";
+import { ReplyInProgress } from "./ReplyInProgress";
 
 const NEAR_BOTTOM_PX = 96;
 
 interface Props {
   thread: Thread;
   model: string;
+  local: boolean;
   onRetry: (message: UiMessage) => void;
+  onDecide: (message: UiMessage, decision: ActionDecision) => void;
   onReload: () => void;
 }
 
-export function ChatWindow({ thread, model, onRetry, onReload }: Props) {
-  const { messages, load, sending, error } = thread;
+export function ChatWindow({ thread, model, local, onRetry, onDecide, onReload }: Props) {
+  const { messages, load, sending, error, live } = thread;
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const [atBottom, setAtBottom] = useState(true);
@@ -40,7 +42,7 @@ export function ChatWindow({ thread, model, onRetry, onReload }: Props) {
     if (!el) return;
     const last = messages[messages.length - 1];
     if (stickRef.current || last?.delivery === "sending") el.scrollTo({ top: el.scrollHeight });
-  }, [messages, sending, error]);
+  }, [messages, sending, error, live]);
 
   if (load === "loading") {
     return (
@@ -76,7 +78,10 @@ export function ChatWindow({ thread, model, onRetry, onReload }: Props) {
         </span>
         <p className="text-lg font-medium">How can I help?</p>
         <p className="max-w-sm text-sm text-mute">
-          Replies come from {model} running on this machine. Write in English or Mongolian.
+          {local
+            ? `Replies come from ${model} running on this machine.`
+            : `Replies come from ${model} on Google's servers; messages are sent to Google.`}{" "}
+          Write in English or Mongolian.
         </p>
         {error && (
           <p role="alert" className="max-w-md text-sm text-danger">
@@ -92,9 +97,15 @@ export function ChatWindow({ thread, model, onRetry, onReload }: Props) {
       <div ref={scrollRef} onScroll={onScroll} className="flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-3xl flex-col gap-6 px-4 py-6">
           {messages.map((message) => (
-            <MessageBubble key={message.key} message={message} disabled={sending} onRetry={onRetry} />
+            <MessageBubble
+              key={message.key}
+              message={message}
+              disabled={sending}
+              onRetry={onRetry}
+              onDecide={onDecide}
+            />
           ))}
-          {sending && <LoadingIndicator />}
+          {sending && <ReplyInProgress live={live} />}
           {error && (
             <div
               role="alert"

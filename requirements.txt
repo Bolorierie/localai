@@ -1,0 +1,23 @@
+fastapi>=0.115
+uvicorn>=0.30
+sqlalchemy>=2.0
+httpx>=0.27
+pydantic>=2.7
+python-dotenv>=1.0
+
+# Photo search: read photos and their GPS/date, iPhone .heic files, offline place names
+pillow>=10.0
+pillow-heif>=0.16
+reverse_geocoder>=1.5
+# Recognizing people (face models are downloaded once from the Photos page)
+opencv-python-headless>=4.8
+
+# Web search (no key) and reading web pages
+ddgs>=9.0
+trafilatura>=2.0
+
+# API keys (Gemini) are kept in Windows Credential Manager
+keyring>=25.0
+
+# Tests
+pytest>=8.0

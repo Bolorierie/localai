@@ -27,7 +27,7 @@ import httpx
 DEFAULT_DOWNLOADS = Path.home() / "Downloads"
 HISTORY_FILE = Path(__file__).resolve().parent / "organize_history.json"
 OLLAMA_URL = "http://127.0.0.1:11434"
-DEFAULT_MODEL = "qwen3:4b"
+DEFAULT_MODEL = os.environ.get("LOCALAI_MODEL", "qwen3.5:9b")
 
 # Extensions that don't need any content or AI inspection
 EXTENSION_MAP: Dict[str, str] = {

@@ -9,6 +9,8 @@ const CHECK_INTERVAL_MS = 30_000;
 export function useHealth() {
   const [backend, setBackend] = useState<"checking" | "online" | "offline">("checking");
   const [model, setModel] = useState<string | null>(null);
+  const [label, setLabel] = useState<string | null>(null);
+  const [local, setLocal] = useState(true);
   const [ollamaIssue, setOllamaIssue] = useState(false);
 
   const check = useCallback(
@@ -17,6 +19,8 @@ export function useHealth() {
         (health) => {
           setBackend("online");
           setModel(health.model || null);
+          setLabel(health.label || null);
+          setLocal(health.local);
         },
         () => setBackend("offline"),
       ),
@@ -39,5 +43,6 @@ export function useHealth() {
   const connection: Connection =
     backend === "online" && ollamaIssue ? "ollama-issue" : backend;
 
-  return { connection, model, recheck: check, setOllamaIssue };
+  /** model: raw id, label: display name, local: false for cloud models such as Gemini. */
+  return { connection, model, label, local, recheck: check, setOllamaIssue };
 }
