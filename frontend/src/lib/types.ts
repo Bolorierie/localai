@@ -161,6 +161,53 @@ export interface Overview {
   recent: ActivityItem[];
 }
 
+export type WorkshopStatus =
+  | "running"
+  | "checking"
+  | "ready"
+  | "failed"
+  | "stopped"
+  | "deployed"
+  | "rolled_back"
+  | "discarded";
+
+export interface WorkshopTaskSummary {
+  id: number;
+  title: string;
+  status: WorkshopStatus;
+  model: string | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
+export interface WorkshopCheck {
+  ok: boolean;
+  output: string;
+}
+
+export interface WorkshopTask extends WorkshopTaskSummary {
+  request: string;
+  provider: string | null;
+  branch: string | null;
+  summary: string | null;
+  error: string | null;
+  steps: Step[];
+  checks: { ok: boolean; typescript: WorkshopCheck; tests: WorkshopCheck } | null;
+  screenshots: { name: string; label: string }[];
+}
+
+export interface WorkshopOverview {
+  tasks: WorkshopTaskSummary[];
+  running: number | null;
+  dirty: boolean;
+  browser: boolean;
+}
+
+export interface WorkshopDiff {
+  files: { path: string; added: number; removed: number }[];
+  patch: string;
+}
+
 export interface Health {
   status: string;
   model: string;

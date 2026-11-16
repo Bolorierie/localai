@@ -1,5 +1,6 @@
 import { Check, ChevronRight, LoaderCircle, X } from "lucide-react";
 import type { StepView } from "@/lib/types";
+import { Linkify } from "./Linkify";
 
 const LABELS: Record<string, string> = {
   read_file: "Read file",
@@ -15,11 +16,18 @@ const LABELS: Record<string, string> = {
   search_photos: "Search photos",
   web_search: "Search the web",
   read_webpage: "Read web page",
+  ws_list_files: "List files",
+  ws_read_file: "Read",
+  ws_search: "Search the code",
+  ws_edit_file: "Edit",
+  ws_write_file: "Write",
+  ws_check: "Run checks",
+  ws_screenshot: "Screenshot",
 };
 
 /** What a step worked on: a file or folder, or for photo search the place and dates. */
 function stepTarget(args: Record<string, unknown>): string | null {
-  const value = args.path ?? args.directory ?? args.source_dir ?? args.url;
+  const value = args.path ?? args.directory ?? args.source_dir ?? args.url ?? args.dir ?? args.view;
   if (typeof value === "string" && value.trim()) return value;
   if (typeof args.query === "string" && args.query.trim()) return `“${args.query}”`;
   const filters = [
@@ -62,7 +70,7 @@ function StepRow({ step }: { step: StepView }) {
           {line}
         </summary>
         <pre className="mt-1 mb-2 ml-5 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md border border-line bg-panel p-2 font-mono text-xs leading-relaxed">
-          {step.output}
+          <Linkify text={step.output} />
         </pre>
       </details>
     </li>

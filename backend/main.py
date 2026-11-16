@@ -16,9 +16,9 @@ from starlette.concurrency import run_in_threadpool
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
-from . import agent, faces, keys, photos, providers, settings, tools
+from . import agent, faces, keys, photos, providers, settings, tools, workshop
 from .database import Base, SessionLocal, engine
-from .models import Action, Conversation, Face, Message, Photo, PhotoFolder, utc_now
+from .models import Action, Conversation, Face, Message, Photo, PhotoFolder, WorkshopTask, utc_now
 from .schemas import (
     ActionOutcomeResponse,
     ActionResponse,
@@ -29,6 +29,11 @@ from .schemas import (
     ModelsResponse,
     SettingsResponse,
     SettingsUpdate,
+    WorkshopCreate,
+    WorkshopDiff,
+    WorkshopOverview,
+    WorkshopTaskDetail,
+    WorkshopTaskSummary,
     ConversationCreate,
     ConversationResponse,
     DiskInfo,
@@ -83,6 +88,7 @@ async def lifespan(app: FastAPI):
         add_column("messages", "status", "VARCHAR(20) DEFAULT 'success'")
         add_column("messages", "steps", "TEXT")
         add_column("photos", "faces_scanned", "BOOLEAN NOT NULL DEFAULT 0")
+    workshop.mark_interrupted()  # a Workshop task can't survive a restart
     # Finish any photo folder (or face search) that was still running when the app last stopped.
     with SessionLocal() as session:
         if (
@@ -106,7 +112,8 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    # 3100: the Workshop's sandbox copy of the app, which reads from this backend for screenshots
+    allow_origins=["http://localhost:3000", f"http://localhost:{workshop.PREVIEW_PORT}"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -778,6 +785,107 @@ async def list_models():
     if not any(o.provider == provider and o.id == model for o in options):
         options.insert(0, current)  # keep the current choice selectable even if it is not listed
     return ModelsResponse(current=current, options=options, problems=problems)
+
+
+# --------------------------------------------------
+# /workshop: the assistant improves its own app in a sandbox
+# --------------------------------------------------
+
+def _workshop_summary(task: WorkshopTask) -> WorkshopTaskSummary:
+    return WorkshopTaskSummary(
+        id=task.id, title=task.title, status=task.status, model=task.model,
+        created_at=task.created_at, finished_at=task.finished_at,
+    )
+
+
+def _workshop_detail(session: Session, task_id: int) -> WorkshopTaskDetail:
+    task = session.get(WorkshopTask, task_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    session.refresh(task)  # the background run updates it from another session
+    return WorkshopTaskDetail(
+        **_workshop_summary(task).model_dump(),
+        request=task.request,
+        provider=task.provider,
+        branch=task.branch,
+        summary=task.summary,
+        error=task.error,
+        steps=json.loads(task.steps or "[]"),
+        checks=json.loads(task.checks) if task.checks else None,
+        screenshots=json.loads(task.screenshots or "[]"),
+    )
+
+
+def _workshop_action(change, task_id: int, session: Session) -> WorkshopTaskDetail:
+    try:
+        change(task_id)
+    except workshop.WorkshopError as error:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error))
+    return _workshop_detail(session, task_id)
+
+
+@app.get("/workshop", response_model=WorkshopOverview)
+def workshop_overview(session: Session = Depends(get_session)):
+    tasks = session.execute(select(WorkshopTask).order_by(WorkshopTask.id.desc()).limit(30)).scalars().all()
+    return WorkshopOverview(
+        tasks=[_workshop_summary(t) for t in tasks],
+        running=workshop.running_task_id(),
+        dirty=workshop.project_is_dirty(),
+        browser=workshop.find_browser() is not None,
+    )
+
+
+@app.post("/workshop/tasks", response_model=WorkshopTaskDetail, status_code=status.HTTP_201_CREATED)
+def start_workshop_task(data: WorkshopCreate, session: Session = Depends(get_session)):
+    """Starting a task is the user's approval for edits inside the sandbox. Nothing else changes until Deploy."""
+    try:
+        task_id = workshop.start_task(data.request)
+    except workshop.WorkshopError as error:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error))
+    return _workshop_detail(session, task_id)
+
+
+@app.get("/workshop/tasks/{task_id}", response_model=WorkshopTaskDetail)
+def get_workshop_task(task_id: int, session: Session = Depends(get_session)):
+    return _workshop_detail(session, task_id)
+
+
+@app.get("/workshop/tasks/{task_id}/diff", response_model=WorkshopDiff)
+def workshop_task_diff(task_id: int):
+    try:
+        return workshop.diff(task_id)
+    except workshop.WorkshopError as error:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error))
+
+
+@app.post("/workshop/tasks/{task_id}/stop", response_model=WorkshopTaskDetail)
+def stop_workshop_task(task_id: int, session: Session = Depends(get_session)):
+    return _workshop_action(workshop.stop_task, task_id, session)
+
+
+@app.post("/workshop/tasks/{task_id}/deploy", response_model=WorkshopTaskDetail)
+def deploy_workshop_task(task_id: int, session: Session = Depends(get_session)):
+    """Merges the task's commit into the app. The running app reloads with the change."""
+    return _workshop_action(workshop.deploy, task_id, session)
+
+
+@app.post("/workshop/tasks/{task_id}/rollback", response_model=WorkshopTaskDetail)
+def rollback_workshop_task(task_id: int, session: Session = Depends(get_session)):
+    return _workshop_action(workshop.rollback, task_id, session)
+
+
+@app.post("/workshop/tasks/{task_id}/discard", response_model=WorkshopTaskDetail)
+def discard_workshop_task(task_id: int, session: Session = Depends(get_session)):
+    return _workshop_action(workshop.discard, task_id, session)
+
+
+@app.get("/workshop/tasks/{task_id}/screenshots/{name}")
+def workshop_screenshot(task_id: int, name: str):
+    try:
+        path = workshop.screenshot_path(task_id, name)
+    except workshop.WorkshopError as error:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error))
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
 # --------------------------------------------------

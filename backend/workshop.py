@@ -1,0 +1,781 @@
+"""
+Workshop: the assistant improves its own app, safely.
+
+A task runs in a sandbox: a git worktree (a separate copy of the project on its own
+branch, kept outside the project folder so the running app does not reload), with the
+frontend's node_modules shared through a junction. The model can only list, read,
+search and edit files inside that sandbox, run the fixed checks (TypeScript and the
+tests) and take screenshots of a second copy of the app on port 3100. Protected files
+(its own safety rules, keys, existing tests) cannot be changed.
+
+When the model is done, the checks run again; if they pass, the change is committed on
+the task's branch. Nothing reaches the real app until the user clicks Deploy (a git
+merge, which the running dev servers pick up), and Roll back reverts that merge.
+"""
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+from sqlalchemy import select
+
+from .database import SessionLocal
+from .models import WorkshopTask
+
+logger = logging.getLogger("localai.workshop")
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# Outside the project folder: the backend's auto-reload must not see sandbox edits.
+# Not under AppData: the Microsoft Store Python redirects writes there into its own private
+# folder, where the browser taking screenshots can't find them.
+SANDBOX_ROOT = (
+    Path.home()
+    / ".localai-workshop"
+    / f"{PROJECT_ROOT.name}-{hashlib.sha1(str(PROJECT_ROOT).lower().encode()).hexdigest()[:8]}"
+)
+# Rewritten by Next.js itself while it runs; not part of a task's change.
+GENERATED_FILES = ["frontend/next-env.d.ts", "frontend/AGENTS.md"]
+PREVIEW_PORT = 3100
+BACKEND_URL = "http://127.0.0.1:8000"
+MAX_STEPS = int(os.environ.get("LOCALAI_WORKSHOP_STEPS", "30"))
+CONTEXT_TOKENS = int(os.environ.get("LOCALAI_WORKSHOP_CTX", "16384"))  # Ollama context for coding runs
+AUTHOR = ["-c", "user.name=Local AI Workshop", "-c", "user.email=workshop@localai.local"]
+
+# Files the Workshop may never change: its own rules, the approval policy and tools,
+# web safety checks, key storage, and project plumbing.
+PROTECTED_FILES = {
+    "backend/workshop.py", "backend/agent.py", "backend/tools.py", "backend/web.py", "backend/keys.py",
+    ".gitignore", "pytest.ini", "requirements.txt", "run.py", "start.bat", "start.ps1", "stop.bat", "stop.ps1",
+    "frontend/package.json", "frontend/package-lock.json",
+}
+HIDDEN_PARTS = {".git", "venv", "data", "node_modules", ".next", "__pycache__", ".pytest_cache"}
+TEXT_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".mjs", ".css", ".md", ".json", ".txt", ".ini", ".html"}
+
+
+class WorkshopError(Exception):
+    """A problem the user (or the model) should see."""
+
+
+# --------------------------------------------------
+# git and process helpers
+# --------------------------------------------------
+
+def git(args: list[str], cwd: Path, check: bool = True, timeout: int = 120) -> str:
+    result = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout,
+        encoding="utf-8", errors="replace",
+    )
+    if check and result.returncode != 0:
+        raise WorkshopError((result.stderr or result.stdout).strip()[:1500] or f"git {args[0]} failed")
+    return result.stdout
+
+
+def project_is_dirty() -> bool:
+    """Uncommitted changes in the real project (they are not part of a new sandbox)."""
+    try:
+        return bool(git(["status", "--porcelain", "--untracked-files=no"], PROJECT_ROOT).strip())
+    except (WorkshopError, OSError):
+        return False
+
+
+def _kill_tree(pid: int) -> None:
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+    else:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+
+def find_browser() -> str | None:
+    """Edge or Chrome, used headless for screenshots."""
+    candidates = [
+        Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft/Edge/Application/msedge.exe",
+        Path(os.environ.get("ProgramFiles", "")) / "Microsoft/Edge/Application/msedge.exe",
+        Path(os.environ.get("ProgramFiles", "")) / "Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
+    ]
+    for candidate in candidates:
+        if str(candidate) and candidate.is_file():
+            return str(candidate)
+    return shutil.which("msedge") or shutil.which("chrome") or shutil.which("google-chrome")
+
+
+# --------------------------------------------------
+# The sandbox: a git worktree on its own branch
+# --------------------------------------------------
+
+class Sandbox:
+    def __init__(self, task_id: int, path: Path, branch: str, base_commit: str):
+        self.task_id = task_id
+        self.path = path
+        self.branch = branch
+        self.base_commit = base_commit
+
+    @property
+    def shots_dir(self) -> Path:
+        return SANDBOX_ROOT / "shots" / str(self.task_id)
+
+    # ---- files -------------------------------------------------------
+
+    def resolve(self, relative: str, writing: bool = False) -> Path:
+        text = (relative or ".").strip().strip('"').replace("\\", "/")
+        if text.startswith("/") or re.match(r"^[A-Za-z]:", text):
+            raise WorkshopError("Use a path relative to the project, like frontend/src/app/page.tsx.")
+        target = (self.path / text).resolve()
+        root = self.path.resolve()
+        if target != root and root not in target.parents:
+            raise WorkshopError("That path is outside the project.")
+        rel = target.relative_to(root).as_posix() if target != root else "."
+        parts = set(rel.split("/"))
+        if parts & HIDDEN_PARTS:
+            raise WorkshopError(f"{rel} is not part of the source code.")
+        name = target.name.lower()
+        if name.startswith(".env") and name != ".env.example":
+            raise WorkshopError("Secret settings files cannot be read or changed.")
+        if writing:
+            if rel in PROTECTED_FILES:
+                raise WorkshopError(f"{rel} is protected (it holds the app's safety rules or setup) and cannot be changed.")
+            if rel.startswith("tests/") and self._existed_at_base(rel):
+                raise WorkshopError(f"{rel} is an existing test and cannot be changed. You may add new test files.")
+        return target
+
+    def _existed_at_base(self, rel: str) -> bool:
+        result = subprocess.run(
+            ["git", "cat-file", "-e", f"{self.base_commit}:{rel}"], cwd=self.path, capture_output=True
+        )
+        return result.returncode == 0
+
+    def list_files(self, directory: str = ".") -> str:
+        folder = self.resolve(directory)
+        if not folder.is_dir():
+            raise WorkshopError(f"{directory} is not a folder.")
+        lines = []
+        for path in sorted(folder.rglob("*")):
+            rel = path.relative_to(self.path).as_posix()
+            if set(rel.split("/")) & HIDDEN_PARTS or path.is_dir():
+                continue
+            lines.append(f"{rel} ({path.stat().st_size} bytes)")
+            if len(lines) >= 300:
+                lines.append("[... more files not listed; list a smaller folder ...]")
+                break
+        return "\n".join(lines) or "(no files)"
+
+    def read_file(self, relative: str, start_line: Any = None, end_line: Any = None) -> str:
+        path = self.resolve(relative)
+        if not path.is_file():
+            raise WorkshopError(f"{relative} does not exist.")
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        start = max(1, int(start_line or 1))
+        end = min(len(lines), int(end_line or start + 399))
+        body = "\n".join(lines[start - 1:end])
+        more = f"\n[... lines {end + 1}-{len(lines)} not shown; read again with start_line ...]" if end < len(lines) else ""
+        return f"{relative} (lines {start}-{end} of {len(lines)}):\n{body}{more}"
+
+    def search(self, query: str, directory: str = ".") -> str:
+        needle = query.strip().lower()
+        if not needle:
+            raise WorkshopError("Search needs some text to look for.")
+        folder = self.resolve(directory)
+        hits = []
+        for path in sorted(folder.rglob("*")):
+            rel = path.relative_to(self.path).as_posix()
+            if path.is_dir() or set(rel.split("/")) & HIDDEN_PARTS or path.suffix not in TEXT_SUFFIXES:
+                continue
+            try:
+                for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                    if needle in line.lower():
+                        hits.append(f"{rel}:{number}: {line.strip()[:200]}")
+                        if len(hits) >= 60:
+                            return "\n".join(hits) + "\n[... more matches not shown ...]"
+            except OSError:
+                continue
+        return "\n".join(hits) or "No matches."
+
+    def write_file(self, relative: str, content: str) -> str:
+        path = self.resolve(relative, writing=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return f"Wrote {relative} ({len(content)} characters)."
+
+    def edit_file(self, relative: str, target: str, replacement: str) -> str:
+        path = self.resolve(relative, writing=True)
+        if not path.is_file():
+            raise WorkshopError(f"{relative} does not exist. Use ws_write_file to create it.")
+        text = path.read_text(encoding="utf-8", errors="replace")
+        count = text.count(target) if target else 0
+        if count == 0:
+            raise WorkshopError("The text to replace was not found. Read the file again and copy the exact text.")
+        if count > 1:
+            raise WorkshopError(f"The text to replace appears {count} times. Include more surrounding lines so it is unique.")
+        path.write_text(text.replace(target, replacement, 1), encoding="utf-8")
+        return f"Edited {relative}."
+
+    # ---- checks ------------------------------------------------------
+
+    def run_checks(self) -> dict[str, Any]:
+        """TypeScript check and the backend tests. Returns {"ok": bool, "typescript": {...}, "tests": {...}}."""
+        frontend = self.path / "frontend"
+        node = shutil.which("node")
+        typescript: dict[str, Any] = {"ok": True, "output": "Skipped (no frontend tools found)."}
+        if node and (frontend / "node_modules" / "typescript").exists():
+            subprocess.run([node, "node_modules/next/dist/bin/next", "typegen"], cwd=frontend,
+                           capture_output=True, text=True, timeout=120)
+            result = subprocess.run([node, "node_modules/typescript/bin/tsc", "--noEmit", "-p", "."], cwd=frontend,
+                                    capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace")
+            output = (result.stdout + result.stderr).strip()
+            typescript = {"ok": result.returncode == 0, "output": output[-4000:] or "No type errors."}
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:warnings", "-p", "no:cacheprovider"],
+            cwd=self.path, capture_output=True, text=True, timeout=600, encoding="utf-8", errors="replace",
+        )
+        output = (result.stdout + result.stderr).strip()
+        tests = {"ok": result.returncode == 0, "output": output[-4000:]}
+        return {"ok": typescript["ok"] and tests["ok"], "typescript": typescript, "tests": tests}
+
+    # ---- preview and screenshots ------------------------------------
+
+    def screenshot(self, view: str, name: str) -> Path:
+        browser = find_browser()
+        if not browser:
+            raise WorkshopError("No Edge or Chrome found for screenshots.")
+        preview.ensure(self)
+        query = {"home": "", "photos": "?view=photos", "chat": "?chat=latest"}.get(view, "")
+        self.shots_dir.mkdir(parents=True, exist_ok=True)
+        target = self.shots_dir / f"{name}.png"
+        target.unlink(missing_ok=True)
+        result = subprocess.run(
+            [browser, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--window-size=1280,860",
+             f"--user-data-dir={SANDBOX_ROOT / 'browser-profile'}", "--virtual-time-budget=8000",
+             f"--screenshot={target}", f"http://localhost:{PREVIEW_PORT}/{query}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        )
+        if not target.is_file():
+            detail = " ".join((result.stderr or "").strip().splitlines()[-2:])[:300]
+            raise WorkshopError(
+                f"The screenshot could not be taken (browser exit code {result.returncode})."
+                + (f" Browser said: {detail}" if detail else "")
+            )
+        return target
+
+
+class Preview:
+    """A second copy of the app's frontend (port 3100) running from the sandbox, using the real backend."""
+
+    def __init__(self) -> None:
+        self.process: subprocess.Popen | None = None
+        self.task_id: int | None = None
+        self.lock = threading.Lock()
+
+    def _pid_file(self) -> Path:
+        return SANDBOX_ROOT / "preview.pid"
+
+    def stop(self) -> None:
+        with self.lock:
+            if self.process is not None:
+                _kill_tree(self.process.pid)
+                self.process = None
+            pid_file = self._pid_file()
+            if pid_file.exists():  # left over from before the app restarted
+                try:
+                    _kill_tree(int(pid_file.read_text().strip()))
+                except ValueError:
+                    pass
+                pid_file.unlink(missing_ok=True)
+            self.task_id = None
+
+    def ensure(self, sandbox: Sandbox) -> None:
+        if self.task_id != sandbox.task_id or self.process is None or self.process.poll() is not None:
+            self.stop()
+            node = shutil.which("node")
+            frontend = sandbox.path / "frontend"
+            if not node or not (frontend / "node_modules" / "next").exists():
+                raise WorkshopError("The frontend tools are missing, so the sandbox app cannot start.")
+            env = dict(os.environ, NEXT_PUBLIC_API_BASE_URL=BACKEND_URL, PORT=str(PREVIEW_PORT))
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+            with self.lock:
+                # webpack: Turbopack refuses node_modules that live outside the sandbox folder
+                self.process = subprocess.Popen(
+                    [node, "node_modules/next/dist/bin/next", "dev", "--webpack", "-p", str(PREVIEW_PORT)],
+                    cwd=frontend, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags,
+                )
+                SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
+                self._pid_file().write_text(str(self.process.pid))
+                self.task_id = sandbox.task_id
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            try:
+                if httpx.get(f"http://localhost:{PREVIEW_PORT}/", timeout=90).status_code == 200:
+                    return
+            except httpx.HTTPError:
+                pass
+            time.sleep(1)
+        raise WorkshopError("The sandbox app did not start in time.")
+
+
+preview = Preview()
+
+
+def create_sandbox(task_id: int, title: str) -> Sandbox:
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:30] or "task"
+    branch = f"self/{task_id}-{slug}"
+    path = SANDBOX_ROOT / "tasks" / str(task_id)
+    if path.exists():
+        remove_sandbox_dir(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    git(["worktree", "prune"], PROJECT_ROOT, check=False)
+    base = git(["rev-parse", "HEAD"], PROJECT_ROOT).strip()
+    git(["worktree", "add", "-b", branch, str(path), base], PROJECT_ROOT)
+    modules = PROJECT_ROOT / "frontend" / "node_modules"
+    if modules.is_dir() and sys.platform == "win32":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(path / "frontend" / "node_modules"), str(modules)],
+                       capture_output=True)
+    elif modules.is_dir():
+        os.symlink(modules, path / "frontend" / "node_modules")
+    return Sandbox(task_id, path, branch, base)
+
+
+def remove_sandbox_dir(path: Path) -> None:
+    """Remove a worktree folder. The shared node_modules link is removed first, so the real one is never touched."""
+    link = path / "frontend" / "node_modules"
+    if os.path.lexists(link):
+        if os.path.islink(link):
+            os.unlink(link)
+        else:
+            os.rmdir(link)  # a junction: removes only the link (fails safely if it were a real folder)
+    git(["worktree", "remove", "--force", str(path)], PROJECT_ROOT, check=False)
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+    git(["worktree", "prune"], PROJECT_ROOT, check=False)
+
+
+# --------------------------------------------------
+# The model's tools
+# --------------------------------------------------
+
+def _tool(name: str, description: str, properties: dict, required: list[str] | None = None) -> dict:
+    return {"type": "function", "function": {
+        "name": name, "description": description,
+        "parameters": {"type": "object", "properties": properties, "required": required or []},
+    }}
+
+
+TOOLS = [
+    _tool("ws_list_files", "List the project's source files in a folder.",
+          {"dir": {"type": "string", "description": "Folder relative to the project, e.g. frontend/src/components."}}),
+    _tool("ws_read_file", "Read a source file (up to 400 lines at a time).",
+          {"path": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}}, ["path"]),
+    _tool("ws_search", "Find text in the source files (case-insensitive). Shows file:line: text.",
+          {"query": {"type": "string"}, "dir": {"type": "string"}}, ["query"]),
+    _tool("ws_edit_file", "Replace one exact, unique piece of text in a file. Read the file first and copy the text exactly.",
+          {"path": {"type": "string"}, "target": {"type": "string"}, "replacement": {"type": "string"}},
+          ["path", "target", "replacement"]),
+    _tool("ws_write_file", "Create a new file, or replace a whole file.",
+          {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
+    _tool("ws_check", "Run the TypeScript check and the backend tests on the sandbox. Fix everything it reports.", {}),
+    _tool("ws_screenshot", "Take a screenshot of the sandbox app to see how the change looks.",
+          {"view": {"type": "string", "enum": ["home", "chat", "photos"],
+                    "description": "home: start screen; chat: the latest conversation; photos: the Photos page."}}),
+]
+
+SYSTEM_PROMPT = """You are improving the source code of "Local AI", the app you run inside, working in a sandbox copy of the project.
+Your changes only reach the real app after the user reviews them and clicks Deploy.
+
+Project layout:
+- frontend/ (Next.js 16, React 19, TypeScript, Tailwind CSS 4). Main screen: frontend/src/app/page.tsx. Components: frontend/src/components/ (ChatWindow, MessageBubble, ChatInput, Sidebar, Home, PhotosPage, SettingsDialog, StepList, ...). Data and API calls: frontend/src/lib/ (types.ts, api.ts). Colors are theme tokens in frontend/src/app/globals.css (bg, panel, raised, line, ink, mute, accent, ok, warn, danger, violet, teal), used as Tailwind classes like bg-panel, text-mute, border-line. Icons come from lucide-react. Client components start with "use client".
+- backend/ (FastAPI, Python): main.py (endpoints), photos.py, faces.py, providers.py, settings.py, models.py, schemas.py. Tests in tests/.
+Protected (you cannot change them): backend/workshop.py, backend/agent.py, backend/tools.py, backend/web.py, backend/keys.py, existing files in tests/, setup files.
+
+How to work:
+1. Find the relevant files with ws_search or ws_list_files, and read them with ws_read_file before changing them.
+2. Make small, focused changes with ws_edit_file (copy the exact text to replace). Keep TypeScript types correct and keep the existing style.
+3. Run ws_check after changing code and fix every error it reports.
+4. For visual changes, use ws_screenshot to look at the result and improve it.
+5. When the task is done and ws_check passes, reply with a short summary of what you changed and why. That reply ends the task.
+Write the summary in the language of the task."""
+
+
+# --------------------------------------------------
+# Running a task (background thread)
+# --------------------------------------------------
+
+_run_lock = threading.Lock()
+_running: dict[int, threading.Event] = {}  # task id -> stop flag
+
+
+def running_task_id() -> int | None:
+    return next(iter(_running), None)
+
+
+def _save(task_id: int, **fields: Any) -> None:
+    with SessionLocal() as session:
+        task = session.get(WorkshopTask, task_id)
+        if task is None:
+            return
+        for key, value in fields.items():
+            setattr(task, key, value)
+        session.commit()
+
+
+def _append(task_id: int, field: str, item: dict) -> None:
+    with SessionLocal() as session:
+        task = session.get(WorkshopTask, task_id)
+        if task is None:
+            return
+        items = json.loads(getattr(task, field) or "[]")
+        items.append(item)
+        setattr(task, field, json.dumps(items, ensure_ascii=False))
+        session.commit()
+
+
+def _model_sees_images(provider: str, model: str) -> bool:
+    if provider != "ollama":
+        return True
+    from . import agent
+
+    try:
+        response = httpx.post(f"{agent.OLLAMA_URL}/api/show", json={"model": model}, timeout=10)
+        return "vision" in (response.json().get("capabilities") or [])
+    except (httpx.HTTPError, ValueError):
+        return False
+
+
+def _compact(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Shorten old tool output and drop old screenshots so long runs fit in a small model's context."""
+    tool_positions = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    keep_full = set(tool_positions[-8:])
+    image_positions = [i for i, m in enumerate(messages) if m.get("images")]
+    keep_image = set(image_positions[-1:])
+    compacted = []
+    for index, message in enumerate(messages):
+        message = dict(message)
+        if message.get("role") == "tool" and index not in keep_full and len(message.get("content", "")) > 400:
+            message["content"] = message["content"][:400] + "\n[... older output shortened ...]"
+        if message.get("images") and index not in keep_image:
+            message.pop("images")
+            message["content"] = "(An earlier screenshot was here.)"
+        compacted.append(message)
+    return compacted
+
+
+def _execute(sandbox: Sandbox, name: str, args: dict[str, Any], shot_number: int) -> tuple[bool, str, Path | None]:
+    try:
+        if name == "ws_list_files":
+            return True, sandbox.list_files(str(args.get("dir") or ".")), None
+        if name == "ws_read_file":
+            return True, sandbox.read_file(str(args.get("path", "")), args.get("start_line"), args.get("end_line")), None
+        if name == "ws_search":
+            return True, sandbox.search(str(args.get("query", "")), str(args.get("dir") or ".")), None
+        if name == "ws_edit_file":
+            return True, sandbox.edit_file(str(args.get("path", "")), str(args.get("target", "")),
+                                           str(args.get("replacement", ""))), None
+        if name == "ws_write_file":
+            return True, sandbox.write_file(str(args.get("path", "")), str(args.get("content", ""))), None
+        if name == "ws_check":
+            result = sandbox.run_checks()
+            if result["ok"]:
+                return True, "All checks passed: TypeScript and the backend tests.", None
+            parts = []
+            if not result["typescript"]["ok"]:
+                parts.append("TypeScript errors:\n" + result["typescript"]["output"][-2500:])
+            if not result["tests"]["ok"]:
+                parts.append("Test failures:\n" + result["tests"]["output"][-2500:])
+            return False, "\n\n".join(parts), None
+        if name == "ws_screenshot":
+            view = str(args.get("view") or "home")
+            path = sandbox.screenshot(view, f"step-{shot_number}-{view}")
+            return True, f"Screenshot of the {view} view taken.", path
+        return False, f"Unknown tool: {name}", None
+    except WorkshopError as error:
+        return False, str(error), None
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        return False, f"{name} failed: {error}", None
+
+
+async def _complete(provider: str, model: str, messages: list[dict[str, Any]], tools: list[dict]) -> dict[str, Any]:
+    from . import agent
+
+    options = {"num_ctx": CONTEXT_TOKENS} if provider == "ollama" else None
+    reply: dict[str, Any] | None = None
+    async for kind, value in agent.model_stream(provider, model, _compact(messages), tools, options=options):
+        if kind == "message":
+            reply = value
+    if reply is None:
+        raise WorkshopError("The model sent no reply.")
+    return reply
+
+
+async def _run(task_id: int, sandbox: Sandbox, request: str, stop: threading.Event) -> None:
+    from . import agent
+
+    provider, model = agent.current_choice()
+    sees_images = _model_sees_images(provider, model)
+    _save(task_id, provider=provider, model=model)
+
+    try:  # how it looks before any change
+        sandbox.screenshot("home", "before-home")
+        _append(task_id, "screenshots", {"name": "before-home", "label": "Before"})
+    except WorkshopError as error:
+        logger.info("No before screenshot: %s", error)
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": request},
+    ]
+    summary = ""
+    shots = 0
+    for _ in range(MAX_STEPS):
+        if stop.is_set():
+            break
+        reply = await _complete(provider, model, messages, TOOLS)
+        _, text = agent.split_thinking(reply.get("content") or "")
+        calls = reply.get("tool_calls") or []
+        if not calls:
+            summary = text.strip()
+            break
+        messages.append({"role": "assistant", "content": text, "tool_calls": calls})
+        for call in calls:
+            if stop.is_set():
+                break
+            name, args = agent.parse_tool_call(call)
+            shots += name == "ws_screenshot"
+            ok, output, image = await asyncio.to_thread(_execute, sandbox, name, args, shots)
+            _append(task_id, "steps", {
+                "tool_name": name, "arguments": {k: v for k, v in args.items() if k not in ("content", "target", "replacement")},
+                "ok": ok, "output": output[:3000], "photos": [],
+            })
+            messages.append({"role": "tool", "tool_name": name, "tool_call_id": call.get("id"), "content": output[:8000]})
+            if image is not None:
+                _append(task_id, "screenshots", {"name": image.stem, "label": f"Step {shots}"})
+                if sees_images:
+                    messages.append({
+                        "role": "user",
+                        "content": f"Here is the screenshot ({args.get('view') or 'home'} view).",
+                        "images": [base64.b64encode(image.read_bytes()).decode()],
+                    })
+    else:
+        summary = summary or f"Stopped after {MAX_STEPS} steps."
+
+    if stop.is_set():
+        _save(task_id, status="stopped", summary=summary or "Stopped by you.", finished_at=datetime.now(timezone.utc))
+        return
+
+    _save(task_id, status="checking", summary=summary)
+    for generated in GENERATED_FILES:
+        git(["checkout", "--", generated], sandbox.path, check=False)
+    if not git(["status", "--porcelain"], sandbox.path).strip():
+        _save(task_id, status="failed", error="The model did not change any files.", finished_at=datetime.now(timezone.utc))
+        return
+
+    checks = await asyncio.to_thread(sandbox.run_checks)
+    _save(task_id, checks=json.dumps(checks, ensure_ascii=False))
+    try:
+        sandbox.screenshot("home", "after-home")
+        _append(task_id, "screenshots", {"name": "after-home", "label": "After"})
+    except WorkshopError as error:
+        logger.info("No after screenshot: %s", error)
+
+    if not checks["ok"]:
+        _save(task_id, status="failed", error="The checks did not pass, so nothing was committed.",
+              finished_at=datetime.now(timezone.utc))
+        return
+
+    title = _title(request)
+    for generated in GENERATED_FILES:  # the checks and screenshots may have rewritten them again
+        git(["checkout", "--", generated], sandbox.path, check=False)
+    git(["add", "-A"], sandbox.path)
+    git([*AUTHOR, "commit", "-q", "-m", f"Workshop: {title}", "-m", summary or "No summary.",
+         "-m", f"Requested in the app: {request[:500]}"], sandbox.path)
+    head = git(["rev-parse", "HEAD"], sandbox.path).strip()
+    _save(task_id, status="ready", result_commit=head, finished_at=datetime.now(timezone.utc))
+
+
+def _worker(task_id: int, sandbox: Sandbox, request: str, stop: threading.Event) -> None:
+    try:
+        asyncio.run(_run(task_id, sandbox, request, stop))
+    except Exception as error:  # noqa: BLE001 - report every failure on the task
+        logger.exception("Workshop task %s failed", task_id)
+        message = str(error) or type(error).__name__
+        _save(task_id, status="failed", error=message[:2000], finished_at=datetime.now(timezone.utc))
+    finally:
+        preview.stop()
+        with _run_lock:
+            _running.pop(task_id, None)
+
+
+def _title(request: str) -> str:
+    first = " ".join(request.strip().split("\n")[0].split())
+    return first[:80] + ("…" if len(first) > 80 else "")
+
+
+def start_task(request: str) -> int:
+    request = request.strip()
+    if len(request) < 5:
+        raise WorkshopError("Describe the change you want in a sentence or two.")
+    title = _title(request)
+    with _run_lock:
+        if _running:
+            raise WorkshopError("Another Workshop task is still running. Wait for it or stop it first.")
+        with SessionLocal() as session:
+            task = WorkshopTask(request=request, title=title, status="running")
+            session.add(task)
+            session.commit()
+            task_id = task.id
+        try:
+            sandbox = create_sandbox(task_id, title)
+        except (WorkshopError, OSError, subprocess.SubprocessError) as error:
+            _save(task_id, status="failed", error=f"Could not create the sandbox: {error}",
+                  finished_at=datetime.now(timezone.utc))
+            raise WorkshopError(f"Could not create the sandbox: {error}")
+        _save(task_id, branch=sandbox.branch, sandbox_path=str(sandbox.path), base_commit=sandbox.base_commit)
+        stop = threading.Event()
+        _running[task_id] = stop
+    threading.Thread(target=_worker, args=(task_id, sandbox, request, stop), name=f"workshop-{task_id}",
+                     daemon=True).start()
+    return task_id
+
+
+def stop_task(task_id: int) -> None:
+    flag = _running.get(task_id)
+    if flag is None:
+        raise WorkshopError("That task is not running.")
+    flag.set()
+
+
+def wait_until_idle(timeout: float = 60.0) -> bool:
+    """For tests."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _running:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def mark_interrupted() -> None:
+    """At startup: tasks that were running when the app stopped can't continue."""
+    preview.stop()
+    with SessionLocal() as session:
+        for task in session.execute(
+            select(WorkshopTask).where(WorkshopTask.status.in_(["running", "checking"]))
+        ).scalars():
+            task.status = "failed"
+            task.error = "Stopped because the app restarted."
+            task.finished_at = datetime.now(timezone.utc)
+        session.commit()
+
+
+# --------------------------------------------------
+# Review, deploy, roll back, discard
+# --------------------------------------------------
+
+def _get(session, task_id: int) -> WorkshopTask:
+    task = session.get(WorkshopTask, task_id)
+    if task is None:
+        raise WorkshopError("Task not found.")
+    return task
+
+
+def diff(task_id: int) -> dict[str, Any]:
+    with SessionLocal() as session:
+        task = _get(session, task_id)
+        base, head, path = task.base_commit, task.result_commit, task.sandbox_path
+    if not base:
+        return {"files": [], "patch": ""}
+    if head:
+        cwd, spec = PROJECT_ROOT, [base, head]
+    elif path and Path(path).exists():
+        git(["add", "-A"], Path(path))  # include new files in the sandbox's view of the change
+        cwd, spec = Path(path), ["--cached", base]
+    else:
+        return {"files": [], "patch": ""}
+    files = []
+    for line in git(["diff", "--numstat", *spec], cwd).splitlines():
+        added, removed, name = (line.split("\t") + ["", "", ""])[:3]
+        files.append({"path": name, "added": int(added) if added.isdigit() else 0,
+                      "removed": int(removed) if removed.isdigit() else 0})
+    patch = git(["diff", *spec], cwd)
+    if len(patch) > 200_000:
+        patch = patch[:200_000] + "\n[... diff shortened ...]"
+    return {"files": files, "patch": patch}
+
+
+def deploy(task_id: int) -> None:
+    if _running:
+        raise WorkshopError("Wait until the running task finishes: deploying restarts the app's backend.")
+    with SessionLocal() as session:
+        task = _get(session, task_id)
+        if task.status != "ready" or not task.branch:
+            raise WorkshopError("Only a finished task whose checks passed can be deployed.")
+        branch, title, sandbox_path = task.branch, task.title, task.sandbox_path
+    if sandbox_path:  # the commit lives on the branch; the sandbox folder is no longer needed
+        remove_sandbox_dir(Path(sandbox_path))
+    before = git(["rev-parse", "HEAD"], PROJECT_ROOT).strip()
+    try:
+        git([*AUTHOR, "merge", "--no-ff", "-m", f"Deploy Workshop task: {title}", branch], PROJECT_ROOT)
+    except WorkshopError as error:
+        git(["merge", "--abort"], PROJECT_ROOT, check=False)
+        raise WorkshopError(
+            "Could not deploy: it clashes with changes in the project. Nothing was changed. Details: " + str(error)
+        )
+    merged = git(["rev-parse", "HEAD"], PROJECT_ROOT).strip()
+    # Saved right away: the merge makes the backend reload within moments.
+    _save(task_id, status="deployed", merge_commit=merged, deployed_from=before, deployed_at=datetime.now(timezone.utc))
+    git(["branch", "-d", branch], PROJECT_ROOT, check=False)
+
+
+def rollback(task_id: int) -> None:
+    if _running:
+        raise WorkshopError("Wait until the running task finishes.")
+    with SessionLocal() as session:
+        task = _get(session, task_id)
+        if task.status != "deployed" or not task.merge_commit:
+            raise WorkshopError("Only a deployed task can be rolled back.")
+        merge_commit, title = task.merge_commit, task.title
+    if subprocess.run(["git", "merge-base", "--is-ancestor", merge_commit, "HEAD"], cwd=PROJECT_ROOT).returncode != 0:
+        raise WorkshopError("That deploy is not part of the current version any more, so it can't be rolled back here.")
+    try:
+        git([*AUTHOR, "revert", "--no-edit", "-m", "1", merge_commit], PROJECT_ROOT)
+    except WorkshopError as error:
+        git(["revert", "--abort"], PROJECT_ROOT, check=False)
+        raise WorkshopError("Could not roll back: later changes depend on it. Nothing was changed. Details: " + str(error))
+    _save(task_id, status="rolled_back", finished_at=datetime.now(timezone.utc))
+
+
+def discard(task_id: int) -> None:
+    with SessionLocal() as session:
+        task = _get(session, task_id)
+        if task.id in _running:
+            raise WorkshopError("Stop the task first.")
+        if task.status in ("deployed", "rolled_back", "discarded"):
+            raise WorkshopError("This task can't be discarded.")
+        branch, sandbox_path = task.branch, task.sandbox_path
+    if sandbox_path:
+        remove_sandbox_dir(Path(sandbox_path))
+    if branch:
+        git(["branch", "-D", branch], PROJECT_ROOT, check=False)
+    shutil.rmtree(SANDBOX_ROOT / "shots" / str(task_id), ignore_errors=True)
+    _save(task_id, status="discarded", finished_at=datetime.now(timezone.utc))
+
+
+def screenshot_path(task_id: int, name: str) -> Path:
+    if not re.fullmatch(r"[a-z0-9-]+", name):
+        raise WorkshopError("Bad screenshot name.")
+    path = SANDBOX_ROOT / "shots" / str(task_id) / f"{name}.png"
+    if not path.is_file():
+        raise WorkshopError("Screenshot not found.")
+    return path

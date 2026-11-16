@@ -22,6 +22,11 @@ import type {
   PhotoStatus,
   Step,
   StreamEvent,
+  WorkshopDiff,
+  WorkshopOverview,
+  WorkshopStatus,
+  WorkshopTask,
+  WorkshopTaskSummary,
 } from "./types";
 
 export const API_BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL ?? "").replace(/\/+$/, "");
@@ -423,6 +428,81 @@ export const deletePerson = (personId: number) =>
   request(`/photos/people/${personId}`, parsePhotoStatus, { method: "DELETE" });
 
 export const faceUrl = (faceId: number) => `${API_BASE_URL}/photos/faces/${faceId}/crop`;
+
+// ---------- Workshop ----------
+
+const WORKSHOP_STATUSES: readonly WorkshopStatus[] = [
+  "running", "checking", "ready", "failed", "stopped", "deployed", "rolled_back", "discarded",
+];
+
+function parseWorkshopSummary(value: unknown): WorkshopTaskSummary {
+  if (isRecord(value) && typeof value.id === "number" && typeof value.title === "string" && typeof value.created_at === "string") {
+    return {
+      id: value.id,
+      title: value.title,
+      status: WORKSHOP_STATUSES.includes(value.status as WorkshopStatus) ? (value.status as WorkshopStatus) : "failed",
+      model: optionalString(value.model),
+      created_at: value.created_at,
+      finished_at: optionalString(value.finished_at),
+    };
+  }
+  throw new Error("Invalid workshop task");
+}
+
+function parseCheck(value: unknown) {
+  return isRecord(value) ? { ok: value.ok === true, output: typeof value.output === "string" ? value.output : "" } : { ok: false, output: "" };
+}
+
+function parseWorkshopTask(value: unknown): WorkshopTask {
+  const summary = parseWorkshopSummary(value);
+  const v = value as Record<string, unknown>;
+  return {
+    ...summary,
+    request: typeof v.request === "string" ? v.request : "",
+    provider: optionalString(v.provider),
+    branch: optionalString(v.branch),
+    summary: optionalString(v.summary),
+    error: optionalString(v.error),
+    steps: Array.isArray(v.steps) ? v.steps.map(parseStep) : [],
+    checks: isRecord(v.checks)
+      ? { ok: v.checks.ok === true, typescript: parseCheck(v.checks.typescript), tests: parseCheck(v.checks.tests) }
+      : null,
+    screenshots: Array.isArray(v.screenshots)
+      ? v.screenshots.filter(isRecord).map((s) => ({ name: String(s.name ?? ""), label: String(s.label ?? "") }))
+      : [],
+  };
+}
+
+export const getWorkshop = () =>
+  request("/workshop", (value): WorkshopOverview => {
+    if (!isRecord(value) || !Array.isArray(value.tasks)) throw new Error("Invalid workshop");
+    return {
+      tasks: value.tasks.map(parseWorkshopSummary),
+      running: typeof value.running === "number" ? value.running : null,
+      dirty: value.dirty === true,
+      browser: value.browser !== false,
+    };
+  });
+
+export const startWorkshopTask = (requestText: string) =>
+  request("/workshop/tasks", parseWorkshopTask, { method: "POST", body: { request: requestText } });
+
+export const getWorkshopTask = (id: number) => request(`/workshop/tasks/${id}`, parseWorkshopTask);
+
+export const getWorkshopDiff = (id: number) =>
+  request(`/workshop/tasks/${id}/diff`, (value): WorkshopDiff => {
+    if (!isRecord(value) || !Array.isArray(value.files)) throw new Error("Invalid diff");
+    return {
+      files: value.files.filter(isRecord).map((f) => ({ path: String(f.path ?? ""), added: number(f.added), removed: number(f.removed) })),
+      patch: typeof value.patch === "string" ? value.patch : "",
+    };
+  });
+
+/** stop, deploy (merge into the app), rollback (revert a deploy) or discard (delete the sandbox). */
+export const workshopAction = (id: number, action: "stop" | "deploy" | "rollback" | "discard") =>
+  request(`/workshop/tasks/${id}/${action}`, parseWorkshopTask, { method: "POST", timeoutMs: 120_000 });
+
+export const workshopShotUrl = (id: number, name: string) => `${API_BASE_URL}/workshop/tasks/${id}/screenshots/${name}`;
 
 // ---------- Settings, models and API keys ----------
 

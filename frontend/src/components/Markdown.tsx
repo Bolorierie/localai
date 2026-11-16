@@ -38,7 +38,8 @@ const components: Components = {
     </div>
   ),
   a: ({ href, children }) => (
-    <a href={href} target="_blank" rel="noopener noreferrer">
+    // Bare "www." addresses become http:// links; open them over https instead.
+    <a href={href?.startsWith("http://www.") ? `https://${href.slice(7)}` : href} target="_blank" rel="noopener noreferrer">
       {children}
     </a>
   ),

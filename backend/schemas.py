@@ -199,6 +199,46 @@ class ModelsResponse(BaseModel):
     options: list[ModelOption]
     problems: list[str]  # e.g. "Ollama is not reachable"
 
+class WorkshopCreate(BaseModel):
+    request: str = Field(min_length=5, max_length=4000)
+
+class WorkshopScreenshot(BaseModel):
+    name: str
+    label: str
+
+class WorkshopTaskSummary(BaseModel):
+    id: int
+    title: str
+    status: str
+    model: str | None = None
+    created_at: datetime
+    finished_at: datetime | None = None
+
+class WorkshopTaskDetail(WorkshopTaskSummary):
+    request: str
+    provider: str | None = None
+    branch: str | None = None
+    summary: str | None = None
+    error: str | None = None
+    steps: list[StepResponse]
+    checks: dict[str, Any] | None = None
+    screenshots: list[WorkshopScreenshot]
+
+class WorkshopOverview(BaseModel):
+    tasks: list[WorkshopTaskSummary]
+    running: int | None = None
+    dirty: bool  # the project has uncommitted changes (not part of a new sandbox)
+    browser: bool  # Edge or Chrome found for screenshots
+
+class WorkshopFileChange(BaseModel):
+    path: str
+    added: int
+    removed: int
+
+class WorkshopDiff(BaseModel):
+    files: list[WorkshopFileChange]
+    patch: str
+
 class ActionOutcomeResponse(BaseModel):
     """Returned after approving or cancelling: the updated action and the new reply."""
     action: ActionResponse
