@@ -1,0 +1,67 @@
+"use client";
+
+import { ArrowUp, LoaderCircle } from "lucide-react";
+import { useLayoutEffect, useRef, type KeyboardEvent } from "react";
+
+const MAX_HEIGHT_PX = 200;
+
+interface Props {
+  value: string;
+  onChange: (value: string) => void;
+  onSubmit: () => void;
+  sending: boolean;
+  disabled: boolean;
+}
+
+export function ChatInput({ value, onChange, onSubmit, sending, disabled }: Props) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const canSend = value.trim().length > 0 && !sending && !disabled;
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, MAX_HEIGHT_PX)}px`;
+  }, [value]);
+
+  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    if (canSend) onSubmit();
+  }
+
+  return (
+    <div className="border-t border-line bg-bg px-4 pb-4 pt-3">
+      <div className="mx-auto max-w-3xl">
+        <div className="flex items-end gap-2 rounded-lg border border-line bg-panel p-2 focus-within:border-accent/60">
+          <textarea
+            ref={ref}
+            rows={1}
+            value={value}
+            readOnly={sending}
+            aria-label="Message"
+            aria-busy={sending}
+            placeholder="Message Local AI"
+            onChange={(event) => onChange(event.target.value)}
+            onKeyDown={onKeyDown}
+            className="max-h-[200px] min-h-9 flex-1 resize-none bg-transparent px-2 py-1.5 text-[0.9375rem] leading-relaxed outline-none placeholder:text-mute"
+          />
+          <button
+            type="button"
+            onClick={onSubmit}
+            disabled={!canSend}
+            aria-label={sending ? "Waiting for response" : "Send message"}
+            className="flex size-9 shrink-0 items-center justify-center rounded-md bg-accent text-bg transition-opacity disabled:cursor-not-allowed disabled:opacity-30"
+          >
+            {sending ? (
+              <LoaderCircle size={16} className="animate-spin" aria-hidden="true" />
+            ) : (
+              <ArrowUp size={16} aria-hidden="true" />
+            )}
+          </button>
+        </div>
+        <p className="mt-2 text-center text-xs text-mute">Enter to send · Shift+Enter for a new line</p>
+      </div>
+    </div>
+  );
+}
