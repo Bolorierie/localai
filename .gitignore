@@ -9,7 +9,9 @@ __pycache__/
 .env.*
 !.env.example
 
-# Database
+# Database / local app data
+scripts/organize_history.json
+data/
 *.db
 *.sqlite
 *.sqlite3
@@ -19,6 +21,7 @@ node_modules/
 .next/
 out/
 dist/
+*.tsbuildinfo
 
 # Build files
 build/

@@ -1,34 +1,60 @@
 
+import json
+import logging
+import shutil
 from contextlib import asynccontextmanager
-from collections.abc import Iterator
+from pathlib import Path
+from collections.abc import AsyncIterator, Iterator
+from datetime import datetime
+from typing import Any
 
 import httpx
-from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi import FastAPI, Depends, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
+from fastapi.responses import FileResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session, selectinload
 
-from .database import engine, Base
-from .models import Conversation, Message
+from . import agent, faces, keys, photos, providers, settings, tools
+from .database import Base, SessionLocal, engine
+from .models import Action, Conversation, Face, Message, Photo, PhotoFolder, utc_now
 from .schemas import (
+    ActionOutcomeResponse,
+    ActionResponse,
+    ActivityItem,
+    ApiKeyUpdate,
+    KeyInfo,
+    ModelOption,
+    ModelsResponse,
+    SettingsResponse,
+    SettingsUpdate,
     ConversationCreate,
     ConversationResponse,
+    DiskInfo,
+    DownloadsInfo,
+    FaceItem,
+    FaceListResponse,
     MessageCreate,
     MessageResponse,
+    OverviewResponse,
+    PersonCreate,
+    PersonFacesAdd,
+    PersonReject,
+    PhotoFolderCreate,
+    PhotoItem,
+    PhotoPlace,
+    PhotoSearchResponse,
+    PhotoStatusResponse,
 )
-from .tools import TOOLS, execute_tool
+from .tools import execute_tool, fenced, truncate
+
+logger = logging.getLogger("localai")
 
 
 # --------------------------------------------------
 # Database configuration
 # --------------------------------------------------
-
-SessionLocal = sessionmaker(
-    bind=engine,
-    autoflush=False,
-    autocommit=False,
-)
-
 
 def get_session() -> Iterator[Session]:
     session = SessionLocal()
@@ -47,12 +73,23 @@ def get_session() -> Iterator[Session]:
 async def lifespan(app: FastAPI):
     # Create database tables when the application starts.
     Base.metadata.create_all(bind=engine)
-    # Ensure status column exists in messages table for existing databases
+    # Add columns that older databases are missing.
     with engine.begin() as conn:
-        cursor = conn.exec_driver_sql("PRAGMA table_info(messages);")
-        columns = [row[1] for row in cursor.fetchall()]
-        if columns and "status" not in columns:
-            conn.exec_driver_sql("ALTER TABLE messages ADD COLUMN status VARCHAR(20) DEFAULT 'success';")
+        def add_column(table: str, column: str, ddl: str) -> None:
+            columns = [row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table});").fetchall()]
+            if columns and column not in columns:
+                conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {ddl};")
+
+        add_column("messages", "status", "VARCHAR(20) DEFAULT 'success'")
+        add_column("messages", "steps", "TEXT")
+        add_column("photos", "faces_scanned", "BOOLEAN NOT NULL DEFAULT 0")
+    # Finish any photo folder (or face search) that was still running when the app last stopped.
+    with SessionLocal() as session:
+        if (
+            session.execute(select(PhotoFolder.id).where(PhotoFolder.needs_index.is_(True)).limit(1)).first()
+            or faces.has_unscanned_photos()
+        ):
+            photos.start_indexing()
     yield
 
 
@@ -74,6 +111,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def get_conversation_or_404(session: Session, conversation_id: int) -> Conversation:
+    conversation = session.get(Conversation, conversation_id)
+    if conversation is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    return conversation
 
 
 # --------------------------------------------------
@@ -132,33 +179,98 @@ def get_messages(
     conversation_id: int,
     session: Session = Depends(get_session),
 ):
-    conversation_stmt = select(Conversation).where(
-        Conversation.id == conversation_id
-    )
-
-    conversation = session.execute(
-        conversation_stmt
-    ).scalar_one_or_none()
-
-    if conversation is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Conversation not found",
-        )
+    get_conversation_or_404(session, conversation_id)
 
     messages_stmt = (
         select(Message)
+        .options(selectinload(Message.action))
         .where(Message.conversation_id == conversation_id)
         .order_by(Message.created_at.asc(), Message.id.asc())
     )
 
-    return session.execute(messages_stmt).scalars().all()
+    messages = session.execute(messages_stmt).scalars().all()
+    return [MessageResponse.model_validate(message) for message in messages]
 
 
 # --------------------------------------------------
-# POST /conversations/{conversation_id}/messages
-# Save user message, call Ollama, save assistant reply.
+# POST /conversations/{conversation_id}/messages        (whole reply as JSON)
+# POST /conversations/{conversation_id}/messages/stream (reply as it is written)
+#
+# Nothing is written to the database until the model has finished, so a
+# failed or stopped request leaves no stray user message behind and a retry
+# cannot create a duplicate.
 # --------------------------------------------------
+
+def load_history(session: Session, conversation_id: int, new_text: str) -> list[dict[str, str]]:
+    history_stmt = (
+        select(Message)
+        .where(Message.conversation_id == conversation_id)
+        .order_by(Message.created_at.asc(), Message.id.asc())
+    )
+    history = [
+        {"role": message.role, "content": message.content}
+        for message in session.execute(history_stmt).scalars().all()
+    ]
+    history.append({"role": "user", "content": new_text})
+    return history
+
+
+def describe_agent_error(error: Exception) -> tuple[int, str] | None:
+    """HTTP status and message for errors talking to Ollama; None for anything else."""
+    if isinstance(error, agent.ModelNotInstalledError):
+        return 502, f"The model {error} is not installed in Ollama. Run: ollama pull {error}"
+    if isinstance(error, httpx.TimeoutException):
+        return 503, "Ollama request timed out"
+    if isinstance(error, httpx.RequestError):
+        return 502, "Could not connect to Ollama. Check that Ollama is running."
+    if isinstance(error, httpx.HTTPStatusError):
+        return 502, f"Ollama returned an error (HTTP {error.response.status_code})"
+    if isinstance(error, providers.ProviderError):
+        return 502, str(error)
+    if isinstance(error, agent.OllamaError):
+        return 502, f"Ollama reported an error: {error}"
+    if isinstance(error, (ValueError, KeyError, TypeError)):
+        return 502, "Invalid response received from Ollama"
+    return None
+
+
+def save_exchange(
+    conversation_id: int,
+    user_text: str,
+    asked_at: datetime,
+    reply: agent.AgentReply,
+) -> MessageResponse:
+    """Save the user message and the reply together, in one transaction."""
+    with SessionLocal() as session:
+        user_message = Message(
+            conversation_id=conversation_id,
+            role="user",
+            content=user_text,
+            status="success",
+            created_at=asked_at,
+        )
+        assistant_message = Message(
+            conversation_id=conversation_id,
+            role="assistant",
+            content=reply.content,
+            status="success",
+            steps=json.dumps([agent.step_record(s) for s in reply.steps], ensure_ascii=False) if reply.steps else None,
+        )
+
+        if reply.action is not None:
+            assistant_message.action = Action(
+                conversation_id=conversation_id,
+                tool_name=reply.action.tool_name,
+                arguments=json.dumps(reply.action.arguments, ensure_ascii=False),
+                summary=reply.action.summary,
+                status="pending",
+            )
+
+        session.add_all([user_message, assistant_message])
+        session.commit()
+        session.refresh(assistant_message)
+        return MessageResponse.model_validate(assistant_message)
+
 
 @app.post(
     "/conversations/{conversation_id}/messages",
@@ -169,163 +281,503 @@ async def create_message(
     data: MessageCreate,
     session: Session = Depends(get_session),
 ):
-    # 1. Verify that the conversation exists.
-
-    conversation_stmt = select(Conversation).where(
-        Conversation.id == conversation_id
-    )
-
-    conversation = session.execute(
-        conversation_stmt
-    ).scalar_one_or_none()
-
-    if conversation is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Conversation not found",
-        )
-
-    # 2. Save the user's message BEFORE calling Ollama.
-
-    user_message = Message(
-        conversation_id=conversation_id,
-        role="user",
-        content=data.content,
-    )
-
-    session.add(user_message)
-    session.commit()
-    session.refresh(user_message)
-
-    # 3. Retrieve the complete conversation history.
-
-    history_stmt = (
-        select(Message)
-        .where(Message.conversation_id == conversation_id)
-        .order_by(Message.created_at.asc(), Message.id.asc())
-    )
-
-    history = session.execute(history_stmt).scalars().all()
-
-    ollama_messages = [
-        {
-            "role": message.role,
-            "content": message.content,
-        }
-        for message in history
-    ]
-
-    # 4. Send conversation history to Ollama (with tool calling enabled).
+    get_conversation_or_404(session, conversation_id)
+    history = load_history(session, conversation_id, data.content)
+    asked_at = utc_now()
 
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            system_instruction = (
-                "You are an autonomous AI assistant running LOCALLY on the user's personal Windows PC (you are NOT in the cloud). "
-                "You have real, active access to local system tools and files through function calling. "
-                "NEVER claim you are in the cloud, and NEVER claim you cannot access or modify local files or run commands. "
-                "When asked to read, write, or edit files, use read_file, write_file, or edit_file. "
-                "When asked to run terminal or PowerShell commands, use run_command. "
-                "When asked to organize, clean, or sort downloads, use organize_downloads or undo_organize. "
-                "When asked to sort photos, use sort_photos. "
-                "When asked to find duplicates or large disk-consuming files, use find_duplicate_files or find_large_files. "
-                "Always respond in the same language as the user's latest message (English for English, Mongolian for Mongolian)."
-            )
+        reply = await agent.run_turn(history)
+    except Exception as error:
+        described = describe_agent_error(error)
+        if described is None:
+            raise
+        raise HTTPException(status_code=described[0], detail=described[1])
 
-            request_messages = [
-                {"role": "system", "content": system_instruction},
-                *ollama_messages,
-            ]
+    return save_exchange(conversation_id, data.content, asked_at, reply)
 
-            response = await client.post(
-                "http://127.0.0.1:11434/api/chat",
-                json={
-                    "model": "qwen3:4b",
-                    "messages": request_messages,
-                    "tools": TOOLS,
-                    "stream": False,
-                },
-            )
 
-            response.raise_for_status()
+def ndjson(event: dict[str, Any]) -> bytes:
+    return (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
 
-            result = response.json()
-            message_obj = result.get("message", {})
-            tool_calls = message_obj.get("tool_calls", [])
 
-            if tool_calls:
-                # Execute tool requested by the model
-                tool_call = tool_calls[0]
-                tool_name = tool_call.get("function", {}).get("name", "")
-                tool_args = tool_call.get("function", {}).get("arguments", {})
+@app.post("/conversations/{conversation_id}/messages/stream")
+async def stream_message(
+    conversation_id: int,
+    data: MessageCreate,
+    session: Session = Depends(get_session),
+):
+    """
+    Newline-delimited JSON events: delta, thinking, step_start, step (see
+    agent.stream_turn), then exactly one of
+      {"type": "done", "message": <MessageResponse>}
+      {"type": "error", "status": <HTTP status>, "detail": <text>}
+    If the client disconnects (the Stop button), nothing is saved.
+    """
+    get_conversation_or_404(session, conversation_id)
+    history = load_history(session, conversation_id, data.content)
+    asked_at = utc_now()
 
-                tool_output = execute_tool(tool_name, tool_args)
+    async def events() -> AsyncIterator[bytes]:
+        try:
+            async for event in agent.stream_turn(history):
+                if event["type"] == "reply":
+                    message = save_exchange(conversation_id, data.content, asked_at, event["reply"])
+                    yield ndjson({"type": "done", "message": message.model_dump(mode="json")})
+                else:
+                    yield ndjson(event)
+        except Exception as error:
+            described = describe_agent_error(error)
+            if described is None:
+                logger.exception("Unexpected error while answering")
+                described = (500, "Something went wrong in the backend. Check the backend window for details.")
+            yield ndjson({"type": "error", "status": described[0], "detail": described[1]})
 
-                # Feed the tool output back to Ollama for natural conversational response
-                followup_messages = [
-                    *request_messages,
-                    message_obj,
-                    {
-                        "role": "tool",
-                        "content": tool_output,
-                    },
-                ]
-
-                followup_resp = await client.post(
-                    "http://127.0.0.1:11434/api/chat",
-                    json={
-                        "model": "qwen3:4b",
-                        "messages": followup_messages,
-                        "stream": False,
-                    },
-                )
-                followup_resp.raise_for_status()
-                assistant_content = followup_resp.json().get("message", {}).get("content", "")
-
-                if not assistant_content or not assistant_content.strip():
-                    assistant_content = tool_output
-            else:
-                assistant_content = message_obj.get("content", "")
-
-            if not isinstance(assistant_content, str) or not assistant_content.strip():
-                raise ValueError("Invalid assistant response")
-
-    except httpx.TimeoutException:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Ollama request timed out",
-        )
-
-    except httpx.RequestError:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Could not connect to Ollama",
-        )
-
-    except httpx.HTTPStatusError:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Ollama returned an unsuccessful response",
-        )
-
-    except (ValueError, KeyError, TypeError):
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Invalid response received from Ollama",
-        )
-
-    # 5. Save the assistant's response.
-
-    assistant_message = Message(
-        conversation_id=conversation_id,
-        role="assistant",
-        content=assistant_content,
+    return StreamingResponse(
+        events(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store"},
     )
 
-    session.add(assistant_message)
-    session.commit()
-    session.refresh(assistant_message)
 
-    return assistant_message
+# --------------------------------------------------
+# POST /actions/{action_id}/approve and /cancel
+# Run or drop an action the model proposed. Each action runs at most once.
+# --------------------------------------------------
+
+def claim_pending_action(session: Session, action_id: int, new_status: str) -> Action:
+    action = session.get(Action, action_id)
+    if action is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Action not found")
+
+    # Only one request can move the action out of "pending", even with double clicks.
+    claimed = session.execute(
+        update(Action)
+        .where(Action.id == action_id, Action.status == "pending")
+        .values(status=new_status)
+    ).rowcount
+    session.commit()
+
+    if claimed != 1:
+        session.refresh(action)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This action was already handled (status: {action.status}).",
+        )
+
+    session.refresh(action)
+    return action
+
+
+def finish_action(session: Session, action: Action, reply_text: str) -> ActionOutcomeResponse:
+    action.resolved_at = utc_now()
+    message = Message(
+        conversation_id=action.conversation_id,
+        role="assistant",
+        content=reply_text,
+        status="success",
+    )
+    session.add(message)
+    session.commit()
+    session.refresh(action)
+    session.refresh(message)
+
+    return ActionOutcomeResponse(
+        action=ActionResponse.model_validate(action),
+        message=MessageResponse.model_validate(message),
+    )
+
+
+@app.post(
+    "/actions/{action_id}/approve",
+    response_model=ActionOutcomeResponse,
+)
+def approve_action(
+    action_id: int,
+    session: Session = Depends(get_session),
+):
+    action = claim_pending_action(session, action_id, "running")
+
+    result = execute_tool(action.tool_name, json.loads(action.arguments))
+
+    action.status = "done" if result.ok else "failed"
+    action.result = result.output
+    heading = "**Done.**" if result.ok else "**That didn't work.** Nothing else was changed."
+    body = fenced(truncate(result.output, max_lines=60, max_chars=6000), "text")
+    return finish_action(session, action, f"{heading}\n\n{body}")
+
+
+@app.post(
+    "/actions/{action_id}/cancel",
+    response_model=ActionOutcomeResponse,
+)
+def cancel_action(
+    action_id: int,
+    session: Session = Depends(get_session),
+):
+    action = claim_pending_action(session, action_id, "cancelled")
+    return finish_action(session, action, "Cancelled. Nothing was changed.")
+
+
+# --------------------------------------------------
+# GET /overview
+# What the home screen shows: Downloads, disk space, approvals.
+# --------------------------------------------------
+
+def action_title(action: Action) -> str:
+    """A short label for the home screen, e.g. "Write notes.txt" or "Run Get-Date"."""
+    try:
+        arguments = json.loads(action.arguments)
+    except json.JSONDecodeError:
+        arguments = {}
+    path = str(arguments.get("path") or "")
+    command = " ".join(str(arguments.get("command") or "").split())
+
+    if action.tool_name == "write_file" and path:
+        return f"Write {Path(path).name}"
+    if action.tool_name == "edit_file" and path:
+        return f"Edit {Path(path).name}"
+    if action.tool_name == "run_command" and command:
+        return f"Run {command if len(command) <= 60 else command[:59] + '…'}"
+    if action.tool_name == "organize_downloads":
+        return "Organize Downloads"
+    if action.tool_name == "undo_organize":
+        return "Undo Downloads organization"
+    if action.tool_name == "sort_photos":
+        return "Sort photos"
+
+    lines = action.summary.strip().splitlines()
+    first = lines[0] if lines else action.tool_name
+    return first.replace("**", "").replace("`", "").rstrip(":").strip()
+
+
+def activity_item(action: Action) -> ActivityItem:
+    return ActivityItem(
+        id=action.id,
+        conversation_id=action.conversation_id,
+        tool_name=action.tool_name,
+        title=action_title(action),
+        status=action.status,
+        created_at=action.created_at,
+    )
+
+
+@app.get("/overview", response_model=OverviewResponse)
+def get_overview(session: Session = Depends(get_session)):
+    downloads = None
+    try:
+        folder = tools.DEFAULT_DOWNLOADS
+        if folder.exists():
+            waiting = sum(1 for path in folder.iterdir() if tools.is_file_ready(path, min_age_seconds=0))
+            downloads = DownloadsInfo(path=str(folder), waiting=waiting)
+    except OSError:
+        logger.warning("Could not read the Downloads folder", exc_info=True)
+
+    disk = None
+    try:
+        drive = Path.home().anchor or "/"
+        usage = shutil.disk_usage(drive)
+        disk = DiskInfo(path=drive, free_bytes=usage.free, total_bytes=usage.total)
+    except OSError:
+        logger.warning("Could not read disk usage", exc_info=True)
+
+    waiting_actions = session.execute(
+        select(Action).where(Action.status == "pending").order_by(Action.created_at.asc(), Action.id.asc()).limit(5)
+    ).scalars().all()
+    recent_actions = session.execute(
+        select(Action).order_by(Action.created_at.desc(), Action.id.desc()).limit(6)
+    ).scalars().all()
+
+    return OverviewResponse(
+        model=agent.MODEL,
+        downloads=downloads,
+        disk=disk,
+        waiting=[activity_item(a) for a in waiting_actions],
+        recent=[activity_item(a) for a in recent_actions],
+    )
+
+
+# --------------------------------------------------
+# /photos: folders to index, search, thumbnails
+# The user picks folders here; the assistant only searches what is indexed.
+# --------------------------------------------------
+
+def photo_status_response(session: Session) -> PhotoStatusResponse:
+    return PhotoStatusResponse.model_validate(photos.summary(session))
+
+
+def get_photo_or_404(session: Session, photo_id: int) -> Photo:
+    photo = session.get(Photo, photo_id)
+    if photo is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Photo not found")
+    return photo
+
+
+@app.get("/photos/status", response_model=PhotoStatusResponse)
+def photo_status(session: Session = Depends(get_session)):
+    return photo_status_response(session)
+
+
+@app.post("/photos/folders", response_model=PhotoStatusResponse, status_code=status.HTTP_201_CREATED)
+def add_photo_folder(data: PhotoFolderCreate, session: Session = Depends(get_session)):
+    try:
+        photos.add_folder(session, data.path)
+    except photos.PhotoError as error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error))
+    photos.start_indexing()
+    return photo_status_response(session)
+
+
+@app.delete("/photos/folders/{folder_id}", response_model=PhotoStatusResponse)
+def remove_photo_folder(folder_id: int, session: Session = Depends(get_session)):
+    """Removes the folder from photo search. The photos themselves are not touched."""
+    try:
+        photos.remove_folder(session, folder_id)
+    except photos.PhotoError as error:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error))
+    return photo_status_response(session)
+
+
+@app.post("/photos/reindex", response_model=PhotoStatusResponse)
+def reindex_photos(session: Session = Depends(get_session)):
+    """Look for new, changed and deleted photos in every folder."""
+    session.execute(update(PhotoFolder).values(needs_index=True))
+    session.commit()
+    photos.start_indexing()
+    return photo_status_response(session)
+
+
+@app.get("/photos/search", response_model=PhotoSearchResponse)
+def search_photos(
+    place: str | None = None,
+    year: int | None = None,
+    month: int | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    person: str | None = None,
+    limit: int = 60,
+    offset: int = 0,
+    session: Session = Depends(get_session),
+):
+    try:
+        total, found = photos.search(session, place, year, month, date_from, date_to, limit, offset, person)
+    except photos.PhotoError as error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error))
+    return PhotoSearchResponse(total=total, photos=[PhotoItem(**photos.photo_item(p)) for p in found])
+
+
+@app.get("/photos/places", response_model=list[PhotoPlace])
+def photo_places(session: Session = Depends(get_session)):
+    return photos.top_places(session)
+
+
+def photo_image(photo_id: int, kind: str, session: Session) -> FileResponse:
+    photo = get_photo_or_404(session, photo_id)
+    try:
+        path = photos.cached_image(photo, kind)
+    except photos.PhotoError as error:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error))
+    except OSError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="This photo could not be opened.")
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.get("/photos/{photo_id}/thumbnail")
+def photo_thumbnail(photo_id: int, session: Session = Depends(get_session)):
+    return photo_image(photo_id, "thumbnail", session)
+
+
+@app.get("/photos/{photo_id}/preview")
+def photo_preview(photo_id: int, session: Session = Depends(get_session)):
+    return photo_image(photo_id, "preview", session)
+
+
+# --------------------------------------------------
+# /photos/faces and /photos/people: recognizing people, on this PC
+# --------------------------------------------------
+
+@app.post("/photos/faces/setup", response_model=PhotoStatusResponse)
+def setup_faces(session: Session = Depends(get_session)):
+    """Download the face models once (about 39 MB from OpenCV's model library), then find faces."""
+    try:
+        if faces.models_ready():
+            photos.start_indexing()
+        else:
+            faces.start_model_download()
+    except faces.FaceError as error:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error))
+    return photo_status_response(session)
+
+
+@app.get("/photos/faces", response_model=FaceListResponse)
+def list_faces(limit: int = 60, offset: int = 0, session: Session = Depends(get_session)):
+    """Faces not matched to anyone yet, biggest first, for picking a few faces of a person."""
+    total, found = faces.face_candidates(session, limit, offset)
+    return FaceListResponse(total=total, faces=[FaceItem(id=f.id, photo_id=f.photo_id) for f in found])
+
+
+@app.get("/photos/faces/{face_id}/crop")
+def face_crop(face_id: int, session: Session = Depends(get_session)):
+    face = session.get(Face, face_id)
+    if face is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Face not found")
+    photo = get_photo_or_404(session, face.photo_id)
+    try:
+        path = faces.face_crop(face, photo, photos.CACHE_DIR)
+    except faces.FaceError as error:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error))
+    except OSError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="This photo could not be opened.")
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+def people_change(change, session: Session) -> PhotoStatusResponse:
+    try:
+        change()
+    except faces.FaceError as error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error))
+    return photo_status_response(session)
+
+
+@app.post("/photos/people", response_model=PhotoStatusResponse, status_code=status.HTTP_201_CREATED)
+def create_person(data: PersonCreate, session: Session = Depends(get_session)):
+    return people_change(lambda: faces.create_person(session, data.name, data.face_ids, data.is_me), session)
+
+
+@app.post("/photos/people/{person_id}/faces", response_model=PhotoStatusResponse)
+def add_person_faces(person_id: int, data: PersonFacesAdd, session: Session = Depends(get_session)):
+    return people_change(lambda: faces.add_faces(session, person_id, data.face_ids), session)
+
+
+@app.post("/photos/people/{person_id}/reject", response_model=PhotoStatusResponse)
+def reject_person_photo(person_id: int, data: PersonReject, session: Session = Depends(get_session)):
+    """"Not them": this photo is not of that person."""
+    return people_change(lambda: faces.reject_photo(session, person_id, data.photo_id), session)
+
+
+@app.delete("/photos/people/{person_id}", response_model=PhotoStatusResponse)
+def delete_person(person_id: int, session: Session = Depends(get_session)):
+    """Forgets the person. Photos are not touched."""
+    return people_change(lambda: faces.delete_person(session, person_id), session)
+
+
+@app.post("/photos/{photo_id}/reveal", status_code=status.HTTP_204_NO_CONTENT)
+def reveal_photo(photo_id: int, session: Session = Depends(get_session)):
+    """Opens File Explorer with the photo selected."""
+    photo = get_photo_or_404(session, photo_id)
+    try:
+        photos.reveal_in_explorer(photo)
+    except photos.PhotoError as error:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error))
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# --------------------------------------------------
+# /settings and /models: internet access, which AI answers, API keys
+# --------------------------------------------------
+
+def settings_response(session: Session) -> SettingsResponse:
+    values = settings.get_all(session)
+    provider, model = agent.current_choice()
+    return SettingsResponse(
+        internet=bool(values["internet"]),
+        provider=provider,
+        model=model,
+        label=providers.model_label(provider, model),
+        local=providers.PROVIDERS.get(provider, {}).get("local", True),
+        keys={name: KeyInfo(**keys.info(name)) for name in keys.KEY_ENV},
+    )
+
+
+@app.get("/settings", response_model=SettingsResponse)
+def get_settings(session: Session = Depends(get_session)):
+    return settings_response(session)
+
+
+@app.put("/settings", response_model=SettingsResponse)
+def update_settings(data: SettingsUpdate, session: Session = Depends(get_session)):
+    changes: dict[str, Any] = {}
+    if data.internet is not None:
+        changes["internet"] = data.internet
+    if data.provider is not None:
+        if data.provider not in providers.PROVIDERS:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown AI provider.")
+        key_name = providers.PROVIDERS[data.provider]["key"]
+        if key_name and not keys.get(key_name):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Add your Google AI Studio key first (Settings → API keys).",
+            )
+        changes["provider"] = data.provider
+        changes["model"] = data.model.strip() if data.model and data.model.strip() else None
+    elif data.model is not None:
+        changes["model"] = data.model.strip() or None
+    settings.update(session, changes)
+    return settings_response(session)
+
+
+@app.put("/settings/keys/{name}", response_model=SettingsResponse)
+def save_api_key(name: str, data: ApiKeyUpdate, session: Session = Depends(get_session)):
+    """Saves the key in Windows Credential Manager. It is never sent back to the browser."""
+    try:
+        keys.save(name, data.key)
+    except keys.KeyError_ as error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error))
+    return settings_response(session)
+
+
+@app.delete("/settings/keys/{name}", response_model=SettingsResponse)
+def remove_api_key(name: str, session: Session = Depends(get_session)):
+    try:
+        keys.remove(name)
+    except keys.KeyError_ as error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error))
+    provider, _ = agent.current_choice()
+    if providers.PROVIDERS.get(provider, {}).get("key") == name and not keys.get(name):
+        settings.update(session, {"provider": "ollama", "model": None})  # back to the local model
+    return settings_response(session)
+
+
+@app.get("/models", response_model=ModelsResponse)
+async def list_models():
+    """Models to choose from: the ones installed in Ollama, plus Gemini models when a Google key is set."""
+    options: list[ModelOption] = []
+    problems: list[str] = []
+
+    try:
+        for item in await agent.list_ollama_models():
+            size = item.get("size")
+            options.append(ModelOption(
+                provider="ollama",
+                id=item["name"],
+                label=providers.model_label("ollama", item["name"]),
+                local=True,
+                detail=f"{size / 1e9:.1f} GB" if isinstance(size, (int, float)) else None,
+            ))
+    except (httpx.HTTPError, ValueError):
+        problems.append("Ollama is not reachable, so models on this PC can't be listed. Is Ollama running?")
+
+    google_key = keys.get("google")
+    if google_key:
+        try:
+            for model_id in await providers.list_gemini_models(google_key):
+                options.append(ModelOption(
+                    provider="gemini", id=model_id, label=providers.model_label("gemini", model_id), local=False,
+                ))
+        except providers.ProviderError as error:
+            problems.append(str(error))
+        except (httpx.HTTPError, ValueError):
+            problems.append("Could not reach Google to list Gemini models.")
+
+    provider, model = await run_in_threadpool(agent.current_choice)
+    current = ModelOption(
+        provider=provider,
+        id=model,
+        label=providers.model_label(provider, model),
+        local=providers.PROVIDERS.get(provider, {}).get("local", True),
+    )
+    if not any(o.provider == provider and o.id == model for o in options):
+        options.insert(0, current)  # keep the current choice selectable even if it is not listed
+    return ModelsResponse(current=current, options=options, problems=problems)
 
 
 # --------------------------------------------------
@@ -335,7 +787,11 @@ async def create_message(
 
 @app.get("/health")
 def health_check():
+    provider, model = agent.current_choice()
     return {
         "status": "ok",
-        "model": "qwen3:4b",
+        "model": model,
+        "provider": provider,
+        "label": providers.model_label(provider, model),
+        "local": providers.PROVIDERS.get(provider, {}).get("local", True),
     }

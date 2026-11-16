@@ -1,4 +1,4 @@
-import { Cpu, Plus, Settings, X } from "lucide-react";
+import { Cpu, Images, Plus, Settings, X } from "lucide-react";
 import type { Connection, Conversation } from "@/lib/types";
 import { ConnectionStatus } from "./ConnectionStatus";
 import { ConversationList } from "./ConversationList";
@@ -10,15 +10,17 @@ interface Props {
   listStatus: "loading" | "ready" | "error";
   listError: string | null;
   activeId: number | null;
+  view: "chat" | "photos";
   connection: Connection;
   onSelect: (id: number) => void;
   onNewChat: () => void;
+  onOpenPhotos: () => void;
   onRetryList: () => void;
   onOpenSettings: () => void;
 }
 
 export function Sidebar(props: Props) {
-  const { open, onClose, onSelect, onNewChat, onOpenSettings } = props;
+  const { open, onClose, onSelect, onNewChat, onOpenPhotos, onOpenSettings, view } = props;
 
   return (
     <>
@@ -30,8 +32,10 @@ export function Sidebar(props: Props) {
         }`}
       >
         <div className="flex h-12 items-center justify-between px-4">
-          <div className="flex items-center gap-2 font-semibold">
-            <Cpu size={18} className="text-accent" aria-hidden="true" />
+          <div className="flex items-center gap-2.5 font-semibold">
+            <span className="flex size-7 items-center justify-center rounded-lg bg-gradient-to-br from-accent to-violet text-bg shadow-sm">
+              <Cpu size={15} aria-hidden="true" />
+            </span>
             Local AI
           </div>
           <button
@@ -44,14 +48,29 @@ export function Sidebar(props: Props) {
           </button>
         </div>
 
-        <div className="px-3 pb-3">
+        <div className="flex flex-col gap-1 px-3 pb-3">
           <button
             type="button"
             onClick={onNewChat}
-            className="flex w-full items-center gap-2 rounded-md border border-line px-3 py-2 text-sm hover:bg-raised"
+            className={`flex w-full items-center gap-2 rounded-lg border px-3 py-2 text-sm transition-colors ${
+              view === "chat" && props.activeId === null
+                ? "border-accent/40 bg-accent/10 text-ink"
+                : "border-line hover:border-accent/40 hover:bg-raised"
+            }`}
           >
-            <Plus size={16} aria-hidden="true" />
+            <Plus size={16} className="text-accent" aria-hidden="true" />
             New chat
+          </button>
+          <button
+            type="button"
+            onClick={onOpenPhotos}
+            aria-current={view === "photos" ? "page" : undefined}
+            className={`mt-1 flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors ${
+              view === "photos" ? "bg-raised text-ink" : "text-mute hover:bg-raised hover:text-ink"
+            }`}
+          >
+            <Images size={16} className="text-ok" aria-hidden="true" />
+            Photos
           </button>
         </div>
 
@@ -60,7 +79,7 @@ export function Sidebar(props: Props) {
             conversations={props.conversations}
             status={props.listStatus}
             error={props.listError}
-            activeId={props.activeId}
+            activeId={view === "chat" ? props.activeId : null}
             onSelect={onSelect}
             onRetry={props.onRetryList}
           />
