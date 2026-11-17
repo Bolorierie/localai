@@ -815,6 +815,7 @@ def _workshop_detail(session: Session, task_id: int) -> WorkshopTaskDetail:
         checks=json.loads(task.checks) if task.checks else None,
         screenshots=json.loads(task.screenshots or "[]"),
         can_continue=workshop.can_continue(task),
+        can_update=workshop.is_behind(task),
     )
 
 
@@ -868,6 +869,13 @@ def continue_workshop_task(task_id: int, data: WorkshopContinue, session: Sessio
     except workshop.WorkshopError as error:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error))
     return _workshop_detail(session, task_id)
+
+
+@app.post("/workshop/tasks/{task_id}/update", response_model=WorkshopTaskDetail)
+def update_workshop_task(task_id: int, session: Session = Depends(get_session)):
+    """Combine a finished task with the latest version of the app (it changed since the task started), then check
+    it again. Clashing code goes to the model to sort out. The app itself is not changed until Deploy."""
+    return _workshop_action(workshop.update_task, task_id, session)
 
 
 @app.post("/workshop/tasks/{task_id}/stop", response_model=WorkshopTaskDetail)

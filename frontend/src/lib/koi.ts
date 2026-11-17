@@ -141,10 +141,35 @@ function vnoise(x: number, y: number, s: number) {
 // ---------- the koi ----------
 
 const WHITE: RGB = [240, 244, 255];
-const BG: RGB = [15, 17, 20]; // the app's --color-bg
-const BG_PACKED = (255 << 24) | (BG[2] << 16) | (BG[1] << 8) | BG[0];
-const GRID_LINE = "rgba(5, 6, 9, 0.94)";
+const DEEP: RGB = [40, 50, 70]; // trails and ripples are darkened toward this on a light page
 const FOOD: RGB = [204, 126, 58];
+
+/** The water's colors, taken from the page's background so the pond follows a light or dark theme. */
+interface Water {
+  bg: RGB;
+  packed: number;
+  light: boolean;
+  grid: string;
+  vignette: string;
+}
+
+function water(bg: RGB): Water {
+  const light = (0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2]) / 255 > 0.5;
+  return {
+    bg,
+    packed: (255 << 24) | (bg[2] << 16) | (bg[1] << 8) | bg[0],
+    light,
+    grid: light ? "rgba(0, 0, 0, 0.07)" : "rgba(5, 6, 9, 0.94)",
+    vignette: light ? "rgba(0,0,0,0.08)" : "rgba(0,0,0,0.55)",
+  };
+}
+
+/** The page's background color, or null while it is transparent or unreadable. */
+function pageBackground(): RGB | null {
+  const parts = getComputedStyle(document.body).backgroundColor.match(/[\d.]+/g);
+  if (!parts || parts.length < 3 || (parts.length > 3 && Number(parts[3]) === 0)) return null;
+  return [Number(parts[0]), Number(parts[1]), Number(parts[2])];
+}
 const FONT = 'ui-monospace, "Cascadia Code", Consolas, monospace';
 
 const KOI = {
@@ -248,6 +273,18 @@ export function createPond(world: HTMLCanvasElement, bokehCanvas: HTMLCanvasElem
   const ripples: Ripple[] = [];
   let raf = 0;
   let last = 0;
+  let W = water(pageBackground() ?? [15, 17, 20]);
+  let framesSinceColorCheck = 0;
+
+  /** Follow a theme change (checked about every 2 seconds, and on resize). */
+  function syncWater() {
+    const bg = pageBackground();
+    if (!bg || bg.every((c, i) => c === W.bg[i])) return;
+    W = water(bg);
+    drawOverlay();
+  }
+
+  const ink = (c: RGB): RGB => (W.light ? mix(c, DEEP, 0.55) : c);
 
   function resize() {
     R.dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
@@ -274,6 +311,7 @@ export function createPond(world: HTMLCanvasElement, bokehCanvas: HTMLCanvasElem
     R.tLife = new Float32Array(n);
     R.tChar = new Uint8Array(n);
     R.font = `600 ${Math.round(R.cell * 1.02)}px ${FONT}`;
+    W = water(pageBackground() ?? W.bg);
     drawOverlay();
     syncPopulation(entities.length === 0);
   }
@@ -285,7 +323,7 @@ export function createPond(world: HTMLCanvasElement, bokehCanvas: HTMLCanvasElem
     const g = overlay.getContext("2d");
     if (!g) return;
     g.clearRect(0, 0, R.W, R.H);
-    g.fillStyle = GRID_LINE;
+    g.fillStyle = W.grid;
     for (let i = 0; i <= R.cols; i++) g.fillRect(i * R.cell, 0, R.line, R.H);
     for (let j = 0; j <= R.rows; j++) g.fillRect(0, j * R.cell, R.W, R.line);
     const rg = g.createRadialGradient(
@@ -297,7 +335,7 @@ export function createPond(world: HTMLCanvasElement, bokehCanvas: HTMLCanvasElem
       Math.hypot(R.W, R.H) * 0.62,
     );
     rg.addColorStop(0, "rgba(0,0,0,0)");
-    rg.addColorStop(1, "rgba(0,0,0,0.55)");
+    rg.addColorStop(1, W.vignette);
     g.fillStyle = rg;
     g.fillRect(0, 0, R.W, R.H);
   }
@@ -589,7 +627,8 @@ export function createPond(world: HTMLCanvasElement, bokehCanvas: HTMLCanvasElem
       const cj = rp.y / R.cell;
       const n = Math.max(8, Math.ceil(TAU * radius * 1.15));
       const seen = new Set<number>();
-      ctx!.fillStyle = `rgba(${rp.color[0] | 0},${rp.color[1] | 0},${rp.color[2] | 0},${alpha.toFixed(3)})`;
+      const c = ink(rp.color);
+      ctx!.fillStyle = `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${alpha.toFixed(3)})`;
       for (let q = 0; q < n; q++) {
         const a = (q / n) * TAU;
         const i = Math.floor(ci + Math.cos(a) * radius);
@@ -605,7 +644,7 @@ export function createPond(world: HTMLCanvasElement, bokehCanvas: HTMLCanvasElem
   function render(dt: number) {
     if (!R.img || !R.bimg) return;
     const buf = R.buf;
-    buf.fill(BG_PACKED);
+    buf.fill(W.packed);
     R.occ.fill(-1);
 
     const sorted = entities.slice().sort((a, b) => a.z - b.z);
@@ -626,7 +665,8 @@ export function createPond(world: HTMLCanvasElement, bokehCanvas: HTMLCanvasElem
     const half = R.cell / 2 + R.line / 2;
 
     // trails fade out underneath the koi
-    const { chars, color, life: trailLife } = KOI.trail;
+    const { chars, life: trailLife } = KOI.trail;
+    const color = ink(KOI.trail.color);
     const life = R.tLife;
     const decay = dt / trailLife;
     for (let idx = 0; idx < life.length; idx++) {
@@ -655,6 +695,10 @@ export function createPond(world: HTMLCanvasElement, bokehCanvas: HTMLCanvasElem
     if (last && now - last < FRAME_MS - 2) return; // about 30 frames a second is plenty for a background
     const dt = last ? clamp((now - last) / 1000, 0, 0.05) : 0.016;
     last = now;
+    if (++framesSinceColorCheck >= 60) {
+      framesSinceColorCheck = 0;
+      syncWater();
+    }
     step(dt);
     render(dt);
   }
@@ -673,6 +717,7 @@ export function createPond(world: HTMLCanvasElement, bokehCanvas: HTMLCanvasElem
       raf = 0;
     },
     still() {
+      syncWater();
       render(0);
     },
     resize() {

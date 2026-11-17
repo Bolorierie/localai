@@ -192,10 +192,13 @@ export interface WorkshopTask extends WorkshopTaskSummary {
   summary: string | null;
   error: string | null;
   steps: Step[];
-  checks: { ok: boolean; typescript: WorkshopCheck; tests: WorkshopCheck } | null;
+  /** conflicts: only while combining with a newer version of the app, when clash markers are left. */
+  checks: { ok: boolean; typescript: WorkshopCheck; tests: WorkshopCheck; conflicts: WorkshopCheck | null } | null;
   screenshots: { name: string; label: string }[];
   /** Failed or stopped, and its sandbox still exists. */
   can_continue: boolean;
+  /** Ready, but made from an older version of the app, so Deploy may clash. */
+  can_update: boolean;
 }
 
 export interface WorkshopOverview {

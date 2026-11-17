@@ -24,6 +24,7 @@ const LABELS: Record<string, string> = {
   ws_check: "Run checks",
   ws_screenshot: "Screenshot",
   ws_nudge: "Told to keep going",
+  ws_update: "Combined with the latest app",
 };
 
 /** What a step worked on: a file or folder, or for photo search the place and dates. */
@@ -32,6 +33,7 @@ function stepTarget(args: Record<string, unknown>): string | null {
   if (typeof value === "string" && value.trim()) return value;
   if (typeof args.query === "string" && args.query.trim()) return `“${args.query}”`;
   if (args.automatic === true) return "automatic, before finishing";
+  if (Array.isArray(args.clashes) && args.clashes.length > 0) return `clashes in ${args.clashes.join(", ")}`;
   const filters = [
     args.person,
     args.place,
