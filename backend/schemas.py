@@ -223,6 +223,10 @@ class WorkshopTaskDetail(WorkshopTaskSummary):
     steps: list[StepResponse]
     checks: dict[str, Any] | None = None
     screenshots: list[WorkshopScreenshot]
+    can_continue: bool = False  # failed or stopped, and its sandbox still exists
+
+class WorkshopContinue(BaseModel):
+    instructions: str = Field(default="", max_length=2000)
 
 class WorkshopOverview(BaseModel):
     tasks: list[WorkshopTaskSummary]

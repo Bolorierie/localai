@@ -8,6 +8,7 @@ import {
   GitMerge,
   Hammer,
   LoaderCircle,
+  Play,
   Rocket,
   ShieldCheck,
   Square,
@@ -17,6 +18,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
+  continueWorkshopTask,
   describeError,
   getWorkshop,
   getWorkshopDiff,
@@ -84,6 +86,20 @@ function TaskDetail({ task, onChanged }: { task: WorkshopTask; onChanged: (task:
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [followUp, setFollowUp] = useState("");
+
+  async function keepGoing() {
+    setBusy("continue");
+    setError(null);
+    try {
+      onChanged(await continueWorkshopTask(task.id, followUp));
+      setFollowUp("");
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusy(null);
+    }
+  }
 
   useEffect(() => {
     if (active(task.status)) return;
@@ -249,6 +265,42 @@ function TaskDetail({ task, onChanged }: { task: WorkshopTask; onChanged: (task:
             </p>
           )}
           {showPatch && <div className="mt-2"><Patch patch={diff.patch} /></div>}
+        </section>
+      )}
+
+      {task.can_continue && (
+        <section className="rounded-lg border border-accent/30 bg-accent/5 p-3">
+          <h4 className="text-sm font-medium">Keep working on it</h4>
+          <p className="mt-0.5 text-xs leading-relaxed text-mute">
+            Continues in the same sandbox, keeping the changes so far. The model is told what went wrong
+            {task.checks && !task.checks.ok ? " (the errors above)" : ""}, plus anything you add here.
+          </p>
+          <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-end">
+            <label htmlFor={`follow-up-${task.id}`} className="sr-only">
+              Extra instructions
+            </label>
+            <textarea
+              id={`follow-up-${task.id}`}
+              value={followUp}
+              onChange={(event) => setFollowUp(event.target.value)}
+              rows={2}
+              placeholder="Anything to add? (optional) e.g. Put the toggle in the sidebar, not in Settings"
+              className="min-w-0 flex-1 resize-y rounded-lg border border-line bg-bg px-3 py-2 text-sm outline-none placeholder:text-mute focus:border-accent/60"
+            />
+            <button
+              type="button"
+              onClick={() => void keepGoing()}
+              disabled={busy !== null}
+              className="flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-accent px-3.5 py-2 text-sm font-medium text-bg hover:opacity-90 disabled:opacity-50"
+            >
+              {busy === "continue" ? (
+                <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+              ) : (
+                <Play size={14} aria-hidden="true" />
+              )}
+              Continue
+            </button>
+          </div>
         </section>
       )}
 

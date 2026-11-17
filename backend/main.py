@@ -29,6 +29,7 @@ from .schemas import (
     ModelsResponse,
     SettingsResponse,
     SettingsUpdate,
+    WorkshopContinue,
     WorkshopCreate,
     WorkshopDiff,
     WorkshopOverview,
@@ -813,6 +814,7 @@ def _workshop_detail(session: Session, task_id: int) -> WorkshopTaskDetail:
         steps=json.loads(task.steps or "[]"),
         checks=json.loads(task.checks) if task.checks else None,
         screenshots=json.loads(task.screenshots or "[]"),
+        can_continue=workshop.can_continue(task),
     )
 
 
@@ -856,6 +858,16 @@ def workshop_task_diff(task_id: int):
         return workshop.diff(task_id)
     except workshop.WorkshopError as error:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error))
+
+
+@app.post("/workshop/tasks/{task_id}/continue", response_model=WorkshopTaskDetail)
+def continue_workshop_task(task_id: int, data: WorkshopContinue, session: Session = Depends(get_session)):
+    """Keep working on a failed or stopped task in its sandbox, with what went wrong and optional new instructions."""
+    try:
+        workshop.continue_task(task_id, data.instructions)
+    except workshop.WorkshopError as error:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error))
+    return _workshop_detail(session, task_id)
 
 
 @app.post("/workshop/tasks/{task_id}/stop", response_model=WorkshopTaskDetail)
