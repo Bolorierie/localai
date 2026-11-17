@@ -27,7 +27,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import httpx
 from sqlalchemy import select
@@ -342,13 +342,30 @@ def create_sandbox(task_id: int, title: str) -> Sandbox:
     git(["worktree", "prune"], PROJECT_ROOT, check=False)
     base = git(["rev-parse", "HEAD"], PROJECT_ROOT).strip()
     git(["worktree", "add", "-b", branch, str(path), base], PROJECT_ROOT)
+    _link_modules(path)
+    return Sandbox(task_id, path, branch, base)
+
+
+def reopen_sandbox(task_id: int, branch: str, base: str) -> Sandbox:
+    """A fresh sandbox on a task's existing branch (Deploy removes the folder; the branch keeps the work)."""
+    path = SANDBOX_ROOT / "tasks" / str(task_id)
+    if path.exists():
+        remove_sandbox_dir(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    git(["worktree", "prune"], PROJECT_ROOT, check=False)
+    git(["worktree", "add", str(path), branch], PROJECT_ROOT)
+    _link_modules(path)
+    return Sandbox(task_id, path, branch, base)
+
+
+def _link_modules(path: Path) -> None:
+    """Share the project's frontend/node_modules with the sandbox instead of installing them again."""
     modules = PROJECT_ROOT / "frontend" / "node_modules"
     if modules.is_dir() and sys.platform == "win32":
         subprocess.run(["cmd", "/c", "mklink", "/J", str(path / "frontend" / "node_modules"), str(modules)],
                        capture_output=True)
     elif modules.is_dir():
         os.symlink(modules, path / "frontend" / "node_modules")
-    return Sandbox(task_id, path, branch, base)
 
 
 def remove_sandbox_dir(path: Path) -> None:
@@ -439,6 +456,8 @@ def check_report(result: dict[str, Any]) -> str:
     if result["ok"]:
         return "All checks passed: TypeScript and the backend tests."
     parts = []
+    if result.get("conflicts") and not result["conflicts"]["ok"]:
+        parts.append(result["conflicts"]["output"])
     if not result["typescript"]["ok"]:
         parts.append("TypeScript errors:\n" + result["typescript"]["output"][-2500:])
     if not result["tests"]["ok"]:
@@ -491,10 +510,49 @@ def _record_step(task_id: int, name: str, args: dict[str, Any], ok: bool, output
     })
 
 
+def _merging(sandbox: Sandbox) -> bool:
+    """Whether the sandbox is in the middle of combining its work with a newer version of the app."""
+    return bool(git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], sandbox.path, check=False).strip())
+
+
+_CONFLICT_MARKER = re.compile(r"^(<{7}|>{7})( |$)")
+
+
+def leftover_conflicts(sandbox: Sandbox) -> list[str]:
+    """While combining with a newer version: changed files that still have git's conflict markers."""
+    if not _merging(sandbox):
+        return []
+    found = []
+    for name in git(["diff", "--name-only", "HEAD"], sandbox.path).splitlines():
+        path = sandbox.path / name
+        if path.suffix.lower() not in TEXT_SUFFIXES or not path.is_file():
+            continue
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        hits = [n for n, line in enumerate(lines, 1) if _CONFLICT_MARKER.match(line)]
+        if hits:
+            found.append(f"{name} (line {hits[0]})")
+    return found
+
+
+def run_all_checks(sandbox: Sandbox) -> dict[str, Any]:
+    """The checks, plus: no conflict markers may be left behind when combining with a newer version."""
+    result = sandbox.run_checks()
+    leftovers = leftover_conflicts(sandbox)
+    if leftovers:
+        result = {**result, "ok": False, "conflicts": {
+            "ok": False,
+            "output": "Conflict markers (<<<<<<<, =======, >>>>>>>) are still in: " + ", ".join(leftovers)
+                      + ". Rewrite each clash so it keeps both versions' features, and remove the marker lines.",
+        }}
+    return result
+
+
 def _restore_generated(sandbox: Sandbox) -> None:
-    """Put back files Next.js rewrites by itself (from the commit, not the index), so they never count as changes."""
+    """Put back files Next.js rewrites by itself (from the commit, not the index), so they never count as changes.
+    While combining with a newer version of the app, its copy wins."""
+    source = "MERGE_HEAD" if _merging(sandbox) else "HEAD"
     for generated in GENERATED_FILES:
-        git(["checkout", "HEAD", "--", generated], sandbox.path, check=False)
+        git(["checkout", source, "--", generated], sandbox.path, check=False)
 
 
 def _has_changes(sandbox: Sandbox) -> bool:
@@ -551,7 +609,7 @@ def _execute(
         if name == "ws_write_file":
             return True, sandbox.write_file(str(args.get("path", "")), str(args.get("content", ""))), None, None
         if name == "ws_check":
-            result = sandbox.run_checks()
+            result = run_all_checks(sandbox)
             return result["ok"], check_report(result), None, result
         if name == "ws_screenshot":
             view = str(args.get("view") or "home")
@@ -621,7 +679,7 @@ async def _run(
                 continue
             if await asyncio.to_thread(_has_changes, sandbox):
                 if last_checks is None or edited_since_check:
-                    last_checks = await asyncio.to_thread(sandbox.run_checks)
+                    last_checks = await asyncio.to_thread(run_all_checks, sandbox)
                     edited_since_check = False
                     _record_step(task_id, "ws_check", {"automatic": True}, last_checks["ok"],
                                  "Automatic check before finishing.\n" + check_report(last_checks))
@@ -670,7 +728,7 @@ async def _run(
         return
 
     # Reuse the last result when nothing was edited since.
-    checks = last_checks if last_checks is not None and not edited_since_check else await asyncio.to_thread(sandbox.run_checks)
+    checks = last_checks if last_checks is not None and not edited_since_check else await asyncio.to_thread(run_all_checks, sandbox)
     _save(task_id, checks=json.dumps(checks, ensure_ascii=False))
     try:
         sandbox.screenshot("home", "after-home")
@@ -695,11 +753,10 @@ async def _run(
     _save(task_id, status="ready", result_commit=head, finished_at=datetime.now(timezone.utc))
 
 
-def _worker(
-    task_id: int, sandbox: Sandbox, request: str, opening: str, stop: threading.Event, before_shot: bool
-) -> None:
+def _worker(task_id: int, job: Callable[[], Awaitable[None]]) -> None:
+    """Runs one task's job (a model run, or an update) in a background thread."""
     try:
-        asyncio.run(_run(task_id, sandbox, request, opening, stop, before_shot))
+        asyncio.run(job())
     except Exception as error:  # noqa: BLE001 - report every failure on the task
         logger.exception("Workshop task %s failed", task_id)
         message = str(error) or type(error).__name__
@@ -737,8 +794,8 @@ def start_task(request: str) -> int:
         _save(task_id, branch=sandbox.branch, sandbox_path=str(sandbox.path), base_commit=sandbox.base_commit)
         stop = threading.Event()
         _running[task_id] = stop
-    threading.Thread(target=_worker, args=(task_id, sandbox, request, request, stop, True), name=f"workshop-{task_id}",
-                     daemon=True).start()
+    threading.Thread(target=_worker, args=(task_id, lambda: _run(task_id, sandbox, request, request, stop, True)),
+                     name=f"workshop-{task_id}", daemon=True).start()
     return task_id
 
 
@@ -801,7 +858,133 @@ def continue_task(task_id: int, instructions: str = "") -> None:
             full_request = task.request
         stop = threading.Event()
         _running[task_id] = stop
-    threading.Thread(target=_worker, args=(task_id, sandbox, full_request, opening, stop, False),
+    threading.Thread(target=_worker, args=(task_id, lambda: _run(task_id, sandbox, full_request, opening, stop, False)),
+                     name=f"workshop-{task_id}", daemon=True).start()
+
+
+# --------------------------------------------------
+# Update: catch a finished task up with the latest version of the app
+# --------------------------------------------------
+
+def is_behind(task: WorkshopTask) -> bool:
+    """A finished task made from an older version of the app (you pulled updates, or deployed something else
+    since). Deploy may then clash; Update combines it with the latest version first."""
+    return task.status == "ready" and bool(task.branch) and _branch_is_behind(task.branch)
+
+
+def _branch_is_behind(branch: str) -> bool:
+    result = subprocess.run(["git", "merge-base", "--is-ancestor", "HEAD", branch], cwd=PROJECT_ROOT,
+                            capture_output=True)
+    return result.returncode == 1  # 0: has the latest version; 128: no such branch
+
+
+def _merge_latest(sandbox: Sandbox, latest: str, title: str) -> list[str]:
+    """Merge the app's latest commit into the task's branch. Returns the files that clash (empty: merged)."""
+    result = subprocess.run(
+        ["git", *AUTHOR, "merge", "--no-ff", "--no-edit", "-m", f"Workshop: update to the latest app ({title})", latest],
+        cwd=sandbox.path, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+    )
+    if result.returncode == 0:
+        return []
+    clashes = git(["diff", "--name-only", "--diff-filter=U"], sandbox.path).splitlines()
+    if not clashes:
+        git(["merge", "--abort"], sandbox.path, check=False)
+        raise WorkshopError("Could not combine it with the latest version of the app: "
+                            + (result.stderr or result.stdout).strip()[:1000])
+    return clashes
+
+
+def _clash_excerpts(sandbox: Sandbox, files: list[str], limit: int = 6000) -> str:
+    """The clashing parts of each file, with a little context, so the model can see them right away."""
+    parts = []
+    for name in files:
+        try:
+            lines = (sandbox.path / name).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        start = None
+        for index, line in enumerate(lines):
+            if line.startswith("<<<<<<<"):
+                start = index
+            elif line.startswith(">>>>>>>") and start is not None:
+                low, high = max(0, start - 3), min(len(lines), index + 4)
+                parts.append(f"In {name}:\n" + "\n".join(lines[low:high]))
+                start = None
+    text = "\n\n".join(parts)
+    return text[:limit] + ("\n[... more clashes not shown; read the files ...]" if len(text) > limit else "")
+
+
+def _clash_prompt(sandbox: Sandbox, request: str, clashes: list[str]) -> str:
+    return (
+        f"Task: {request}\n\n"
+        "You finished this task earlier, but the app has changed since then (newer updates were added). Your change "
+        "was combined with the latest version, but git could not combine these files by itself:\n"
+        + "\n".join(f"- {name}" for name in clashes)
+        + "\n\nIn each clash, the part between <<<<<<< HEAD and ======= is your version; the part between ======= "
+        "and >>>>>>> is the app's newer version. Rewrite every clash so the file keeps BOTH the app's newer "
+        "features and your change, and remove all the marker lines. Read each file before editing it.\n\n"
+        f"The clashes:\n\n{_clash_excerpts(sandbox, clashes)}\n\n"
+        "Then run ws_check, fix anything it reports, and reply with a short summary when it passes."
+    )
+
+
+async def _update(task_id: int, sandbox: Sandbox, request: str, clashes: list[str], previous_summary: str,
+                  stop: threading.Event) -> None:
+    if clashes:
+        _record_step(task_id, "ws_update", {"clashes": clashes}, True,
+                     "Combined with the latest version of the app. These files clash and need sorting out: "
+                     + ", ".join(clashes))
+        opening = _clash_prompt(sandbox, request, clashes)
+    else:
+        _record_step(task_id, "ws_update", {}, True, "Combined with the latest version of the app without clashes.")
+        checks = await asyncio.to_thread(run_all_checks, sandbox)
+        _record_step(task_id, "ws_check", {"automatic": True}, checks["ok"],
+                     "Checking the combined version.\n" + check_report(checks))
+        if checks["ok"]:
+            _save(task_id, status="checking", checks=json.dumps(checks, ensure_ascii=False))
+            try:
+                sandbox.screenshot("home", "after-home")
+                _append(task_id, "screenshots", {"name": "after-home", "label": "After"})
+            except WorkshopError as error:
+                logger.info("No after screenshot: %s", error)
+            head = git(["rev-parse", "HEAD"], sandbox.path).strip()
+            _save(task_id, status="ready", result_commit=head, finished_at=datetime.now(timezone.utc))
+            return
+        opening = (
+            f"Task: {request}\n\nYou finished this task earlier. Your change was just combined with the latest "
+            "version of the app (newer updates were added), and now the checks fail:\n\n"
+            f"{check_report(checks)}\n\nFix these errors with the tools without removing the app's newer features, "
+            "run ws_check, and reply with a short summary when it passes."
+        )
+    await _run(task_id, sandbox, request, opening, stop, False)
+    with SessionLocal() as session:  # keep what the change does; add how the update went
+        task = session.get(WorkshopTask, task_id)
+        if task is not None and previous_summary and task.summary and task.summary != previous_summary:
+            task.summary = f"{previous_summary}\n\nUpdated to the latest version of the app: {task.summary}"
+            session.commit()
+
+
+def update_task(task_id: int) -> None:
+    """Combine a finished task with the latest version of the app, so Deploy won't clash. Clashing files go to
+    the model to sort out; either way the checks run again before it is ready to deploy."""
+    with _run_lock:
+        if _running:
+            raise WorkshopError("Another Workshop task is still running. Wait for it or stop it first.")
+        with SessionLocal() as session:
+            task = _get(session, task_id)
+            if task.status != "ready" or not task.branch:
+                raise WorkshopError("Only a finished task that is ready to deploy can be updated.")
+            if not is_behind(task):
+                raise WorkshopError("It already includes the latest version of the app. Deploy it as it is.")
+            request, branch, title, summary = task.request, task.branch, task.title, task.summary or ""
+        latest = git(["rev-parse", "HEAD"], PROJECT_ROOT).strip()
+        sandbox = reopen_sandbox(task_id, branch, latest)
+        clashes = _merge_latest(sandbox, latest, title)
+        # From now on the change is shown against the latest version.
+        _save(task_id, status="running", base_commit=latest, result_commit=None, error=None, finished_at=None)
+        stop = threading.Event()
+        _running[task_id] = stop
+    threading.Thread(target=_worker, args=(task_id, lambda: _update(task_id, sandbox, request, clashes, summary, stop)),
                      name=f"workshop-{task_id}", daemon=True).start()
 
 
@@ -885,9 +1068,13 @@ def deploy(task_id: int) -> None:
         git([*AUTHOR, "merge", "--no-ff", "-m", f"Deploy Workshop task: {title}", branch], PROJECT_ROOT)
     except WorkshopError as error:
         git(["merge", "--abort"], PROJECT_ROOT, check=False)
-        raise WorkshopError(
-            "Could not deploy: it clashes with changes in the project. Nothing was changed. Details: " + str(error)
-        )
+        hints = []
+        if _branch_is_behind(branch):
+            hints.append("Your app changed since this task started and both touch the same code: press Update to "
+                         "combine it with the latest version first.")
+        if project_is_dirty():
+            hints.append("Your project has uncommitted changes that clash with it: commit or undo them first.")
+        raise WorkshopError(" ".join(["Could not deploy. Nothing was changed.", *hints, f"Details: {error}"]))
     merged = git(["rev-parse", "HEAD"], PROJECT_ROOT).strip()
     # Saved right away: the merge makes the backend reload within moments.
     _save(task_id, status="deployed", merge_commit=merged, deployed_from=before, deployed_at=datetime.now(timezone.utc))

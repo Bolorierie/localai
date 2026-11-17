@@ -321,8 +321,104 @@ def test_deploy_never_overwrites_unsaved_work(client, ollama, project):
 
     response = client.post(f"/workshop/tasks/{task['id']}/deploy")
 
-    assert response.status_code == 409 and "Nothing was changed" in response.json()["detail"]
+    detail = response.json()["detail"]
+    assert response.status_code == 409 and "Nothing was changed" in detail
+    assert "uncommitted changes" in detail and "Update" not in detail  # Update can't help with unsaved edits
     assert page.read_text(encoding="utf-8") == 'export const title = "My own edit";\n'
+    assert client.get(f"/workshop/tasks/{task['id']}").json()["status"] == "ready"
+
+
+def commit_in_project(root, path, text, message="A newer version of the app"):
+    """Like pulling an update: the app moves on while a finished task waits to be deployed."""
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / path).write_text(text, encoding="utf-8")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", message)
+
+
+def test_update_combines_a_finished_task_with_the_latest_app(client, ollama, project):
+    root, _ = project
+    task = run_task(client, ollama)
+    assert task["can_update"] is False
+    commit_in_project(root, "frontend/src/koi.ts", "export const koi = 8;\n")
+    assert client.get(f"/workshop/tasks/{task['id']}").json()["can_update"] is True
+
+    response = client.post(f"/workshop/tasks/{task['id']}/update")
+
+    assert response.status_code == 200, response.text
+    assert workshop.wait_until_idle()
+    task = client.get(f"/workshop/tasks/{task['id']}").json()
+    assert task["status"] == "ready", task
+    assert task["can_update"] is False
+    assert [s["tool_name"] for s in task["steps"][-2:]] == ["ws_update", "ws_check"]
+    assert len(ollama.requests) == len(EDIT_SCRIPT)  # combined cleanly: no model needed
+    # The change is now shown against the latest version: only the task's own edit.
+    diff = client.get(f"/workshop/tasks/{task['id']}/diff").json()
+    assert [f["path"] for f in diff["files"]] == ["frontend/src/page.tsx"]
+
+    assert client.post(f"/workshop/tasks/{task['id']}/deploy").status_code == 200
+    assert '"Hi there"' in (root / "frontend/src/page.tsx").read_text(encoding="utf-8")
+    assert (root / "frontend/src/koi.ts").is_file()
+
+
+def test_a_clashing_deploy_can_be_updated_and_the_model_sorts_it_out(client, ollama, project):
+    root, _ = project
+    task = run_task(client, ollama)  # "Hello" -> "Hi there"
+    commit_in_project(root, "frontend/src/page.tsx", 'export const title = "Hello, friend";\n')
+
+    clash = client.post(f"/workshop/tasks/{task['id']}/deploy")
+
+    assert clash.status_code == 409 and "press Update" in clash.json()["detail"]
+    assert client.get(f"/workshop/tasks/{task['id']}").json()["status"] == "ready"
+
+    # The failed deploy removed the sandbox folder; Update brings it back from the task's branch.
+    ollama.queue(
+        tool_reply("ws_write_file", path="frontend/src/page.tsx", content='export const title = "Hi there, friend";\n'),
+        text_reply("Kept both: the new wording and the friendlier ending."),
+    )
+    assert client.post(f"/workshop/tasks/{task['id']}/update").status_code == 200
+    assert workshop.wait_until_idle()
+
+    task = client.get(f"/workshop/tasks/{task['id']}").json()
+    assert task["status"] == "ready", task
+    update = next(s for s in task["steps"] if s["tool_name"] == "ws_update")
+    assert update["arguments"] == {"clashes": ["frontend/src/page.tsx"]}
+    prompt = user_messages(ollama.requests[len(EDIT_SCRIPT)])[0]
+    assert "<<<<<<< HEAD" in prompt and '"Hello, friend"' in prompt and '"Hi there"' in prompt
+    assert task["summary"].startswith("Changed the page title to Hi there.")
+    assert "Kept both" in task["summary"]
+
+    deployed = client.post(f"/workshop/tasks/{task['id']}/deploy")
+    assert deployed.status_code == 200, deployed.text
+    assert (root / "frontend/src/page.tsx").read_text(encoding="utf-8") == 'export const title = "Hi there, friend";\n'
+    assert "routes.d.ts" not in (root / "frontend/next-env.d.ts").read_text(encoding="utf-8")
+
+
+def test_clash_markers_left_behind_fail_the_checks(client, ollama, project, monkeypatch):
+    monkeypatch.setattr(workshop, "MAX_FIX_ROUNDS", 1)
+    root, _ = project
+    task = run_task(client, ollama)
+    commit_in_project(root, "frontend/src/page.tsx", 'export const title = "Hello, friend";\n')
+    ollama.queue(text_reply("Done."), text_reply("Done."))
+
+    assert client.post(f"/workshop/tasks/{task['id']}/update").status_code == 200
+    assert workshop.wait_until_idle()
+
+    task = client.get(f"/workshop/tasks/{task['id']}").json()
+    assert task["status"] == "failed"
+    assert task["checks"]["conflicts"]["ok"] is False
+    assert "frontend/src/page.tsx" in task["checks"]["conflicts"]["output"]
+    assert any("Conflict markers" in m for m in user_messages(ollama.requests[-1]))  # its fix round said so
+    assert task["can_continue"] is True
+    assert client.post(f"/workshop/tasks/{task['id']}/deploy").status_code == 409
+
+
+def test_update_only_when_the_app_moved_on(client, ollama, project):
+    task = run_task(client, ollama)
+
+    response = client.post(f"/workshop/tasks/{task['id']}/update")
+
+    assert response.status_code == 409 and "already includes the latest" in response.json()["detail"]
     assert client.get(f"/workshop/tasks/{task['id']}").json()["status"] == "ready"
 
 

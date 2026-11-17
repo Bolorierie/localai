@@ -465,12 +465,18 @@ function parseWorkshopTask(value: unknown): WorkshopTask {
     error: optionalString(v.error),
     steps: Array.isArray(v.steps) ? v.steps.map(parseStep) : [],
     checks: isRecord(v.checks)
-      ? { ok: v.checks.ok === true, typescript: parseCheck(v.checks.typescript), tests: parseCheck(v.checks.tests) }
+      ? {
+          ok: v.checks.ok === true,
+          typescript: parseCheck(v.checks.typescript),
+          tests: parseCheck(v.checks.tests),
+          conflicts: isRecord(v.checks.conflicts) ? parseCheck(v.checks.conflicts) : null,
+        }
       : null,
     screenshots: Array.isArray(v.screenshots)
       ? v.screenshots.filter(isRecord).map((s) => ({ name: String(s.name ?? ""), label: String(s.label ?? "") }))
       : [],
     can_continue: v.can_continue === true,
+    can_update: v.can_update === true,
   };
 }
 
@@ -503,11 +509,18 @@ export const getWorkshopDiff = (id: number) =>
 export const continueWorkshopTask = (id: number, instructions: string) =>
   request(`/workshop/tasks/${id}/continue`, parseWorkshopTask, { method: "POST", body: { instructions } });
 
-/** stop, deploy (merge into the app), rollback (revert a deploy) or discard (delete the sandbox). */
-export const workshopAction = (id: number, action: "stop" | "deploy" | "rollback" | "discard") =>
+export type WorkshopAction = "stop" | "update" | "deploy" | "rollback" | "discard";
+
+/**
+ * stop, update (combine with the latest version of the app), deploy (merge into the app),
+ * rollback (revert a deploy) or discard (delete the sandbox).
+ */
+export const workshopAction = (id: number, action: WorkshopAction) =>
   request(`/workshop/tasks/${id}/${action}`, parseWorkshopTask, { method: "POST", timeoutMs: 120_000 });
 
-export const workshopShotUrl = (id: number, name: string) => `${API_BASE_URL}/workshop/tasks/${id}/screenshots/${name}`;
+/** version: changes when a screenshot is retaken under the same name, so the browser doesn't show an old copy. */
+export const workshopShotUrl = (id: number, name: string, version?: string | null) =>
+  `${API_BASE_URL}/workshop/tasks/${id}/screenshots/${name}${version ? `?v=${encodeURIComponent(version)}` : ""}`;
 
 // ---------- Settings, models and API keys ----------
 

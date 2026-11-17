@@ -26,6 +26,7 @@ import {
   startWorkshopTask,
   workshopAction,
   workshopShotUrl,
+  type WorkshopAction,
 } from "@/lib/api";
 import { formatListTime } from "@/lib/format";
 import { stepView } from "@/lib/live";
@@ -113,7 +114,7 @@ function TaskDetail({ task, onChanged }: { task: WorkshopTask; onChanged: (task:
     };
   }, [task.id, task.status]);
 
-  async function act(action: "stop" | "deploy" | "rollback" | "discard") {
+  async function act(action: WorkshopAction) {
     setBusy(action);
     setError(null);
     try {
@@ -199,13 +200,14 @@ function TaskDetail({ task, onChanged }: { task: WorkshopTask; onChanged: (task:
       {task.checks && (
         <section className="flex flex-wrap gap-2">
           {[
-            { label: "TypeScript", check: task.checks.typescript },
-            { label: "Tests", check: task.checks.tests },
-          ].map(({ label, check }) => (
+            ...(task.checks.conflicts ? [{ label: "Clashes", text: "Clash markers left", check: task.checks.conflicts }] : []),
+            { label: "TypeScript", text: null, check: task.checks.typescript },
+            { label: "Tests", text: null, check: task.checks.tests },
+          ].map(({ label, text, check }) => (
             <details key={label} className="group min-w-0 flex-1 basis-56 rounded-lg border border-line">
               <summary className={`flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-sm ${check.ok ? "text-ok" : "text-danger"} [&::-webkit-details-marker]:hidden`}>
                 {check.ok ? <Check size={14} aria-hidden="true" /> : <X size={14} aria-hidden="true" />}
-                {label} {check.ok ? "passed" : "failed"}
+                {text ?? `${label} ${check.ok ? "passed" : "failed"}`}
               </summary>
               <pre className="max-h-48 overflow-auto whitespace-pre-wrap border-t border-line p-2 font-mono text-xs text-mute">
                 {check.output || "No output."}
@@ -220,9 +222,9 @@ function TaskDetail({ task, onChanged }: { task: WorkshopTask; onChanged: (task:
           <h4 className="mb-2 text-xs font-medium uppercase tracking-wider text-mute">Screenshots</h4>
           <div className="grid gap-3 sm:grid-cols-2">
             {[before, after].filter(Boolean).map((shot) => (
-              <a key={shot!.name} href={workshopShotUrl(task.id, shot!.name)} target="_blank" rel="noopener noreferrer" className="group block">
+              <a key={shot!.name} href={workshopShotUrl(task.id, shot!.name, task.finished_at)} target="_blank" rel="noopener noreferrer" className="group block">
                 {/* eslint-disable-next-line @next/next/no-img-element -- served by the local backend */}
-                <img src={workshopShotUrl(task.id, shot!.name)} alt={`${shot!.label} the change`} className="w-full rounded-lg border border-line group-hover:border-accent/50" />
+                <img src={workshopShotUrl(task.id, shot!.name, task.finished_at)} alt={`${shot!.label} the change`} className="w-full rounded-lg border border-line group-hover:border-accent/50" />
                 <span className="mt-1 block text-xs text-mute">{shot!.label}</span>
               </a>
             ))}
@@ -301,6 +303,30 @@ function TaskDetail({ task, onChanged }: { task: WorkshopTask; onChanged: (task:
               Continue
             </button>
           </div>
+        </section>
+      )}
+
+      {task.can_update && (
+        <section className="rounded-lg border border-warn/40 bg-warn/5 p-3">
+          <h4 className="text-sm font-medium">Your app changed since this task started</h4>
+          <p className="mt-0.5 text-xs leading-relaxed text-mute">
+            Newer updates were added (for example, ones you pulled). If they touch the same code, Deploy will clash.
+            Update combines this change with the latest version, lets the assistant sort out any clashes, and runs the
+            checks again. Your app isn&apos;t changed until you deploy.
+          </p>
+          <button
+            type="button"
+            onClick={() => void act("update")}
+            disabled={busy !== null}
+            className="mt-2 flex items-center gap-1.5 rounded-lg bg-warn px-3.5 py-1.5 text-sm font-medium text-bg hover:opacity-90 disabled:opacity-50"
+          >
+            {busy === "update" ? (
+              <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+            ) : (
+              <GitMerge size={14} aria-hidden="true" />
+            )}
+            Update to the latest app
+          </button>
         </section>
       )}
 
