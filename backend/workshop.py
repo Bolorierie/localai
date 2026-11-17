@@ -15,6 +15,7 @@ merge, which the running dev servers pick up), and Roll back reverts that merge.
 
 import asyncio
 import base64
+import difflib
 import hashlib
 import json
 import logging
@@ -60,7 +61,17 @@ PROTECTED_FILES = {
     "backend/workshop.py", "backend/agent.py", "backend/tools.py", "backend/web.py", "backend/keys.py",
     ".gitignore", "pytest.ini", "requirements.txt", "run.py", "start.bat", "start.ps1", "stop.bat", "stop.ps1",
     "frontend/package.json", "frontend/package-lock.json",
+    "WORKSHOP.md",  # the notes every task starts from: the user keeps them, not the model
 }
+NOTES_FILE = "WORKSHOP.md"
+EDIT_TOOLS = {"ws_edit_file", "ws_write_file", "ws_replace_lines"}
+REQUIRE_PLAN = True  # the model writes a plan (ws_plan) before its first edit
+SELF_REVIEW = True  # once the checks pass, the model reviews its own diff before finishing
+# Screens the preview can show, and how wide the browser window is.
+VIEWS = {"home": "", "chat": "?chat=latest", "photos": "?view=photos", "workshop": "?view=workshop",
+         "settings": "?settings=open"}
+# Headless Edge/Chrome won't make a window narrower than about 500 px; that is already the phone layout.
+WINDOW_SIZES = {"desktop": "1280,860", "phone": "500,900"}
 HIDDEN_PARTS = {".git", "venv", "data", "node_modules", ".next", "__pycache__", ".pytest_cache"}
 TEXT_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".mjs", ".css", ".md", ".json", ".txt", ".ini", ".html"}
 
@@ -182,9 +193,11 @@ class Sandbox:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         start = max(1, int(start_line or 1))
         end = min(len(lines), int(end_line or start + 399))
-        body = "\n".join(lines[start - 1:end])
+        width = len(str(end))
+        body = "\n".join(f"{number:>{width}}| {line}" for number, line in enumerate(lines[start - 1:end], start))
         more = f"\n[... lines {end + 1}-{len(lines)} not shown; read again with start_line ...]" if end < len(lines) else ""
-        return f"{relative} (lines {start}-{end} of {len(lines)}):\n{body}{more}"
+        return (f"{relative} (lines {start}-{end} of {len(lines)}; each line starts with its number and '| ', "
+                f"which is not part of the file):\n{body}{more}")
 
     def search(self, query: str, directory: str = ".") -> str:
         needle = query.strip().lower()
@@ -218,12 +231,46 @@ class Sandbox:
             raise WorkshopError(f"{relative} does not exist. Use ws_write_file to create it.")
         text = path.read_text(encoding="utf-8", errors="replace")
         count = text.count(target) if target else 0
+        if count == 0 and target:
+            # Copied from ws_read_file together with the line numbers: drop them and try again.
+            bare = strip_line_numbers(target)
+            if bare != target and text.count(bare) == 1:
+                target, replacement, count = bare, strip_line_numbers(replacement), 1
         if count == 0:
-            raise WorkshopError("The text to replace was not found. Read the file again and copy the exact text.")
+            raise WorkshopError(
+                "The text to replace was not found. " + closest_text_hint(text, target)
+                + "Copy the exact text from the file, or use ws_replace_lines with the line numbers."
+            )
         if count > 1:
             raise WorkshopError(f"The text to replace appears {count} times. Include more surrounding lines so it is unique.")
         path.write_text(text.replace(target, replacement, 1), encoding="utf-8")
         return f"Edited {relative}."
+
+    def replace_lines(self, relative: str, start_line: Any, end_line: Any, replacement: str) -> str:
+        """Replace lines start..end (counted from 1, both included) with new text; empty text deletes them."""
+        path = self.resolve(relative, writing=True)
+        if not path.is_file():
+            raise WorkshopError(f"{relative} does not exist. Use ws_write_file to create it.")
+        text = path.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        try:
+            start, end = int(start_line), int(end_line)
+        except (TypeError, ValueError):
+            raise WorkshopError("start_line and end_line must be line numbers from ws_read_file.")
+        if not 1 <= start <= end <= len(lines):
+            raise WorkshopError(f"{relative} has {len(lines)} lines. Pick start_line and end_line between 1 and "
+                                f"{len(lines)}, with start_line no bigger than end_line.")
+        new = strip_line_numbers(replacement).split("\n") if replacement else []
+        if new and new[-1] == "":  # a final line break would add an empty line
+            new.pop()
+        lines[start - 1:end] = new
+        path.write_text("\n".join(lines) + ("\n" if text.endswith("\n") else ""), encoding="utf-8")
+        low, high = max(1, start - 2), min(len(lines), start + len(new) + 1)
+        width = len(str(high))
+        shown = "\n".join(f"{number:>{width}}| {lines[number - 1]}" for number in range(low, high + 1))
+        moved = " Lines after it have new numbers now." if len(new) != end - start + 1 else ""
+        return (f"Replaced lines {start}-{end} of {relative} with {len(new)} line{'s' if len(new) != 1 else ''}."
+                f"{moved} Lines {low}-{high} now:\n{shown}")
 
     # ---- checks ------------------------------------------------------
 
@@ -249,19 +296,19 @@ class Sandbox:
 
     # ---- preview and screenshots ------------------------------------
 
-    def screenshot(self, view: str, name: str) -> Path:
+    def screenshot(self, view: str, name: str, width: str = "desktop") -> Path:
         browser = find_browser()
         if not browser:
             raise WorkshopError("No Edge or Chrome found for screenshots.")
         preview.ensure(self)
-        query = {"home": "", "photos": "?view=photos", "chat": "?chat=latest"}.get(view, "")
         self.shots_dir.mkdir(parents=True, exist_ok=True)
         target = self.shots_dir / f"{name}.png"
         target.unlink(missing_ok=True)
         result = subprocess.run(
-            [browser, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--window-size=1280,860",
+            [browser, "--headless=new", "--disable-gpu", "--hide-scrollbars",
+             f"--window-size={WINDOW_SIZES.get(width, WINDOW_SIZES['desktop'])}",
              f"--user-data-dir={SANDBOX_ROOT / 'browser-profile'}", "--virtual-time-budget=8000",
-             f"--screenshot={target}", f"http://localhost:{PREVIEW_PORT}/{query}"],
+             f"--screenshot={target}", preview_url(view)],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
         )
         if not target.is_file():
@@ -271,6 +318,47 @@ class Sandbox:
                 + (f" Browser said: {detail}" if detail else "")
             )
         return target
+
+
+def preview_url(view: str) -> str:
+    return f"http://localhost:{PREVIEW_PORT}/{VIEWS.get(view, '')}"
+
+
+_LINE_NUMBER = re.compile(r"^\s*\d+\| ?")
+
+
+def strip_line_numbers(text: str) -> str:
+    """Remove the "12| " prefixes ws_read_file adds, when every non-empty line has one (copied along by mistake)."""
+    lines = text.split("\n")
+    filled = [line for line in lines if line.strip()]
+    if not filled or not all(_LINE_NUMBER.match(line) for line in filled):
+        return text
+    return "\n".join(_LINE_NUMBER.sub("", line, count=1) if line.strip() else line for line in lines)
+
+
+def closest_text_hint(text: str, target: str) -> str:
+    """Where the file has text most like the target (ignoring indentation), so the next try can get it right."""
+    lines = text.splitlines()
+    wanted = [line.strip() for line in target.strip("\n").splitlines()][:60]
+    if not lines or not any(wanted):
+        return ""
+    joined = "\n".join(wanted)
+    size = len(wanted)
+    best, best_at = 0.0, -1
+    for index in range(max(1, len(lines) - size + 1)):
+        window = "\n".join(line.strip() for line in lines[index:index + size])
+        matcher = difflib.SequenceMatcher(None, window, joined, autojunk=False)
+        if matcher.real_quick_ratio() <= best or matcher.quick_ratio() <= best:
+            continue
+        ratio = matcher.ratio()
+        if ratio > best:
+            best, best_at = ratio, index
+    if best < 0.6:
+        return ""
+    end = min(len(lines), best_at + size)
+    width = len(str(end))
+    shown = "\n".join(f"{number:>{width}}| {lines[number - 1]}" for number in range(best_at + 1, end + 1))
+    return f"The closest text is at lines {best_at + 1}-{end}:\n{shown}\n"
 
 
 class Preview:
@@ -393,40 +481,79 @@ def _tool(name: str, description: str, properties: dict, required: list[str] | N
     }}
 
 
+_SCREENS = "home: start screen; chat: the latest conversation; photos: Photos page; workshop: Workshop page; settings: the Settings dialog open."
+
 TOOLS = [
     _tool("ws_list_files", "List the project's source files in a folder.",
           {"dir": {"type": "string", "description": "Folder relative to the project, e.g. frontend/src/components."}}),
-    _tool("ws_read_file", "Read a source file (up to 400 lines at a time).",
+    _tool("ws_read_file", "Read a source file (up to 400 lines at a time). Each line is shown as '12| code'; the number "
+          "is not part of the file.",
           {"path": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}}, ["path"]),
     _tool("ws_search", "Find text in the source files (case-insensitive). Shows file:line: text.",
           {"query": {"type": "string"}, "dir": {"type": "string"}}, ["query"]),
-    _tool("ws_edit_file", "Replace one exact, unique piece of text in a file. Read the file first and copy the text exactly.",
+    _tool("ws_plan", "Before changing any file, write your plan: a short list of the files you will change and what "
+          "you will change in each. Call it again if the plan changes.",
+          {"plan": {"type": "string"},
+           "view": {"type": "string", "enum": list(VIEWS),
+                    "description": "The screen where the change shows, for the before/after screenshots. " + _SCREENS}},
+          ["plan"]),
+    _tool("ws_replace_lines", "Replace lines start_line to end_line (both included, numbers from ws_read_file) with "
+          "new text. Empty text deletes them. Read the file again before the next change: later line numbers shift.",
+          {"path": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"},
+           "replacement": {"type": "string"}}, ["path", "start_line", "end_line", "replacement"]),
+    _tool("ws_edit_file", "Replace one exact, unique piece of text in a file. Copy the text exactly from the file "
+          "(without the line numbers).",
           {"path": {"type": "string"}, "target": {"type": "string"}, "replacement": {"type": "string"}},
           ["path", "target", "replacement"]),
     _tool("ws_write_file", "Create a new file, or replace a whole file.",
           {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
     _tool("ws_check", "Run the TypeScript check and the backend tests on the sandbox. Fix everything it reports.", {}),
     _tool("ws_screenshot", "Take a screenshot of the sandbox app to see how the change looks.",
-          {"view": {"type": "string", "enum": ["home", "chat", "photos"],
-                    "description": "home: start screen; chat: the latest conversation; photos: the Photos page."}}),
+          {"view": {"type": "string", "enum": list(VIEWS), "description": _SCREENS},
+           "width": {"type": "string", "enum": list(WINDOW_SIZES),
+                     "description": "phone: a narrow window (about 500 pixels) with the phone layout."}}),
 ]
 
 SYSTEM_PROMPT = """You are improving the source code of "Local AI", the app you run inside, working in a sandbox copy of the project.
 Your changes only reach the real app after the user reviews them and clicks Deploy.
 
-Project layout:
-- frontend/ (Next.js 16, React 19, TypeScript, Tailwind CSS 4). Main screen: frontend/src/app/page.tsx. Components: frontend/src/components/ (ChatWindow, MessageBubble, ChatInput, Sidebar, Home, PhotosPage, SettingsDialog, StepList, ...). Data and API calls: frontend/src/lib/ (types.ts, api.ts). Colors are theme tokens in frontend/src/app/globals.css (bg, panel, raised, line, ink, mute, accent, ok, warn, danger, violet, teal), used as Tailwind classes like bg-panel, text-mute, border-line. Icons come from lucide-react. Client components start with "use client".
-- backend/ (FastAPI, Python): main.py (endpoints), photos.py, faces.py, providers.py, settings.py, models.py, schemas.py. Tests in tests/.
-Protected (you cannot change them): backend/workshop.py, backend/agent.py, backend/tools.py, backend/web.py, backend/keys.py, existing files in tests/, setup files.
+{notes}
 
 How to work:
-1. Find the relevant files with ws_search or ws_list_files, and read them with ws_read_file before changing them.
-2. Make small, focused changes with ws_edit_file (copy the exact text to replace). Keep TypeScript types correct and keep the existing style.
-3. Run ws_check after changing code and fix every error it reports.
-4. For visual changes, use ws_screenshot to look at the result and improve it.
-5. When the task is done and ws_check passes, reply with a short summary of what you changed and why. That reply ends the task.
+1. Find the relevant files with ws_search or ws_list_files, and read them with ws_read_file.
+2. Before changing anything, call ws_plan: which files you will change, what you will change in each, and which screen shows it.
+3. Make small, focused changes: ws_replace_lines with the line numbers from ws_read_file (read the file again after each change, the numbers shift), or ws_edit_file with the exact text. Keep TypeScript types correct and keep the existing style.
+4. Run ws_check after changing code and fix every error it reports.
+5. For visual changes, use ws_screenshot on the screen you changed to look at the result and improve it.
+6. When the task is done and ws_check passes, reply with a short summary of what you changed and why. That reply ends the task.
 Never stop to announce what you will do next ("Let me write the file:"): do it with the tools right away. A reply without a tool call means you are finished.
 Write the summary in the language of the task."""
+
+# Used when the project has no WORKSHOP.md.
+DEFAULT_NOTES = """Project layout:
+- frontend/ (Next.js 16, React 19, TypeScript, Tailwind CSS 4). Main screen: frontend/src/app/page.tsx. Components: frontend/src/components/. Data and API calls: frontend/src/lib/ (types.ts, api.ts). Colors are theme tokens in frontend/src/app/globals.css, used as Tailwind classes like bg-panel, text-mute, border-line. Icons come from lucide-react. Client components start with "use client".
+- backend/ (FastAPI, Python): main.py (endpoints), settings.py, models.py, schemas.py. Tests in tests/.
+Protected (you cannot change them): backend/workshop.py, backend/agent.py, backend/tools.py, backend/web.py, backend/keys.py, existing files in tests/, setup files."""
+
+
+def system_prompt(sandbox: Sandbox) -> str:
+    """The rules plus the project's own notes (WORKSHOP.md), so the model doesn't spend steps finding its way."""
+    notes_path = sandbox.path / NOTES_FILE
+    try:
+        notes = notes_path.read_text(encoding="utf-8", errors="replace").strip()[:6000]
+    except OSError:
+        notes = ""
+    return SYSTEM_PROMPT.format(notes=notes or DEFAULT_NOTES)
+
+
+PLAN_FIRST = ("Write your plan with ws_plan first: which files you will change and what you will change in each. "
+              "Then make the change.")
+REVIEW_MESSAGE = (
+    "The checks pass. Before you finish, check your change against the task.\n\nThe task:\n{request}\n\n"
+    "Everything you changed (a diff: lines starting with - were removed, + were added):\n{diff}\n\n"
+    "Does it do what the task asked, and only that? If you removed or rewrote anything the task did not ask for, "
+    "or something is missing, fix it now with the tools and run ws_check. If it is right, reply with your final summary."
+)
 
 MAX_FIX_ROUNDS = 3  # times failing checks are sent back to the model before giving up
 MAX_NUDGES = 2  # times the model is reminded to act instead of describing what it will do
@@ -503,7 +630,7 @@ def _append(task_id: int, field: str, item: dict) -> None:
 def _record_step(task_id: int, name: str, args: dict[str, Any], ok: bool, output: str) -> None:
     _append(task_id, "steps", {
         "tool_name": name,
-        "arguments": {k: v for k, v in args.items() if k not in ("content", "target", "replacement")},
+        "arguments": {k: v for k, v in args.items() if k not in ("content", "target", "replacement", "plan")},
         "ok": ok,
         "output": output[:3000],
         "photos": [],
@@ -606,6 +733,9 @@ def _execute(
         if name == "ws_edit_file":
             return True, sandbox.edit_file(str(args.get("path", "")), str(args.get("target", "")),
                                            str(args.get("replacement", ""))), None, None
+        if name == "ws_replace_lines":
+            return True, sandbox.replace_lines(str(args.get("path", "")), args.get("start_line"), args.get("end_line"),
+                                               str(args.get("replacement") or "")), None, None
         if name == "ws_write_file":
             return True, sandbox.write_file(str(args.get("path", "")), str(args.get("content", ""))), None, None
         if name == "ws_check":
@@ -613,8 +743,10 @@ def _execute(
             return result["ok"], check_report(result), None, result
         if name == "ws_screenshot":
             view = str(args.get("view") or "home")
-            path = sandbox.screenshot(view, f"step-{shot_number}-{view}")
-            return True, f"Screenshot of the {view} view taken.", path, None
+            view = view if view in VIEWS else "home"
+            width = "phone" if args.get("width") == "phone" else "desktop"
+            path = sandbox.screenshot(view, f"step-{shot_number}-{view}", width)
+            return True, f"Screenshot of the {view} view taken{' at phone width' if width == 'phone' else ''}.", path, None
         return False, f"Unknown tool: {name}", None, None
     except WorkshopError as error:
         return False, str(error), None, None
@@ -645,15 +777,15 @@ async def _run(
     sees_images = _model_sees_images(provider, model)
     _save(task_id, provider=provider, model=model)
 
-    if before_shot:
-        try:  # how it looks before any change
-            sandbox.screenshot("home", "before-home")
-            _append(task_id, "screenshots", {"name": "before-home", "label": "Before"})
-        except WorkshopError as error:
-            logger.info("No before screenshot: %s", error)
+    # With a plan, the before screenshot waits for it: the plan says which screen the change shows on,
+    # and no file can change before it.
+    planned = not REQUIRE_PLAN or bool(_last_plan(task_id))
+    shoot_before_at_plan = before_shot and not planned
+    if before_shot and planned:
+        _before_screenshot(task_id, sandbox, "home")
 
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt(sandbox)},
         {"role": "user", "content": opening},
     ]
     summary = ""
@@ -662,6 +794,7 @@ async def _run(
     edited_since_check = True
     fix_rounds = 0
     nudges = 0
+    reviewed = not SELF_REVIEW
     for _ in range(MAX_STEPS):
         if stop.is_set():
             break
@@ -691,6 +824,16 @@ async def _run(
                             round=fix_rounds, total=MAX_FIX_ROUNDS, errors=check_report(last_checks))},
                     ]
                     continue
+                if last_checks["ok"] and not reviewed:  # one look at its own diff before it is done
+                    reviewed = True
+                    _record_step(task_id, "ws_review", {}, True,
+                                 "Asked to check its own change against the task before finishing.")
+                    diff = await asyncio.to_thread(_review_diff, sandbox)
+                    messages += [
+                        {"role": "assistant", "content": text},
+                        {"role": "user", "content": REVIEW_MESSAGE.format(request=request, diff=diff)},
+                    ]
+                    continue
             summary = text
             break
 
@@ -699,9 +842,27 @@ async def _run(
             if stop.is_set():
                 break
             name, args = agent.parse_tool_call(call)
+            if name == "ws_plan":
+                plan = str(args.get("plan") or "").strip()
+                view = str(args.get("view") or "home")
+                if plan:
+                    planned = True
+                    output = "Plan saved. Now carry it out with the tools."
+                    if shoot_before_at_plan:  # nothing has changed yet: this is how it looks before
+                        shoot_before_at_plan = False
+                        await asyncio.to_thread(_before_screenshot, task_id, sandbox, view if view in VIEWS else "home")
+                else:
+                    output = "The plan was empty. " + PLAN_FIRST
+                _record_step(task_id, "ws_plan", {"view": view} if plan else {}, bool(plan), plan or output)
+                messages.append({"role": "tool", "tool_name": name, "tool_call_id": call.get("id"), "content": output})
+                continue
+            if name in EDIT_TOOLS and not planned:
+                _record_step(task_id, name, args, False, PLAN_FIRST)
+                messages.append({"role": "tool", "tool_name": name, "tool_call_id": call.get("id"), "content": PLAN_FIRST})
+                continue
             shots += name == "ws_screenshot"
             ok, output, image, checks_result = await asyncio.to_thread(_execute, sandbox, name, args, shots)
-            if ok and name in ("ws_edit_file", "ws_write_file"):
+            if ok and name in EDIT_TOOLS:
                 edited_since_check = True
             if checks_result is not None:
                 last_checks, edited_since_check = checks_result, False
@@ -730,11 +891,7 @@ async def _run(
     # Reuse the last result when nothing was edited since.
     checks = last_checks if last_checks is not None and not edited_since_check else await asyncio.to_thread(run_all_checks, sandbox)
     _save(task_id, checks=json.dumps(checks, ensure_ascii=False))
-    try:
-        sandbox.screenshot("home", "after-home")
-        _append(task_id, "screenshots", {"name": "after-home", "label": "After"})
-    except WorkshopError as error:
-        logger.info("No after screenshot: %s", error)
+    await asyncio.to_thread(_after_screenshot, task_id, sandbox)
 
     if not checks["ok"]:
         rounds = f" even after {fix_rounds} fix round{'s' if fix_rounds != 1 else ''}" if fix_rounds else ""
@@ -751,6 +908,50 @@ async def _run(
          "-m", f"Requested in the app: {request[:500]}"], sandbox.path)
     head = git(["rev-parse", "HEAD"], sandbox.path).strip()
     _save(task_id, status="ready", result_commit=head, finished_at=datetime.now(timezone.utc))
+
+
+def _plan_from_steps(steps_json: str | None) -> str:
+    for step in reversed(json.loads(steps_json or "[]")):
+        if step.get("tool_name") == "ws_plan" and step.get("ok"):
+            return str(step.get("output") or "")
+    return ""
+
+
+def _last_plan(task_id: int) -> str:
+    """The task's latest plan, from any run of it (a Continue or Update keeps the first run's plan)."""
+    with SessionLocal() as session:
+        task = session.get(WorkshopTask, task_id)
+        return _plan_from_steps(task.steps) if task else ""
+
+
+def _before_screenshot(task_id: int, sandbox: Sandbox, view: str) -> None:
+    try:  # how it looks before any change
+        sandbox.screenshot(view, f"before-{view}")
+        _append(task_id, "screenshots", {"name": f"before-{view}", "label": "Before"})
+    except WorkshopError as error:
+        logger.info("No before screenshot: %s", error)
+
+
+def _after_screenshot(task_id: int, sandbox: Sandbox) -> None:
+    """The same screen as the before screenshot (home when there is none), now with the change."""
+    with SessionLocal() as session:
+        task = session.get(WorkshopTask, task_id)
+        shots = json.loads(task.screenshots or "[]") if task else []
+    before = next((s["name"] for s in shots if str(s.get("name", "")).startswith("before-")), "before-home")
+    view = before.removeprefix("before-")
+    view = view if view in VIEWS else "home"
+    try:
+        sandbox.screenshot(view, f"after-{view}")
+        _append(task_id, "screenshots", {"name": f"after-{view}", "label": "After"})
+    except WorkshopError as error:
+        logger.info("No after screenshot: %s", error)
+
+
+def _review_diff(sandbox: Sandbox, limit: int = 6000) -> str:
+    """Everything the task changed so far, for the model's self-review."""
+    _has_changes(sandbox)  # stages it, without files Next.js rewrote
+    patch = git(["diff", "--cached", sandbox.base_commit], sandbox.path)
+    return patch[:limit] + ("\n[... rest of the diff not shown ...]" if len(patch) > limit else "")
 
 
 def _worker(task_id: int, job: Callable[[], Awaitable[None]]) -> None:
@@ -810,7 +1011,7 @@ def can_continue(task: WorkshopTask) -> bool:
 
 
 def _continue_prompt(sandbox: Sandbox, request: str, error: str | None, checks_json: str | None,
-                     instructions: str) -> str:
+                     instructions: str, plan: str = "") -> str:
     _has_changes(sandbox)  # stages the work so far, without files Next.js rewrote
     stat = git(["diff", "--cached", "--stat", sandbox.base_commit], sandbox.path).strip()
     patch = git(["diff", "--cached", sandbox.base_commit], sandbox.path)
@@ -828,7 +1029,8 @@ def _continue_prompt(sandbox: Sandbox, request: str, error: str | None, checks_j
         f"Task: {request}\n\n"
         "You already worked on this task in this sandbox, but it is not finished. Your earlier conversation is "
         "not remembered, so read the files you need again before changing them.\n\n"
-        f"Your changes so far:\n{stat or '(no changes yet)'}\n\n{patch}\n\n"
+        + (f"Your plan:\n{plan}\n\n" if plan else "")
+        + f"Your changes so far:\n{stat or '(no changes yet)'}\n\n{patch}\n\n"
         f"What went wrong last time:\n{problems}{extra}\n\n"
         "Continue the task: fix what is broken, run ws_check, and reply with a short summary when it passes."
     )
@@ -850,7 +1052,8 @@ def continue_task(task_id: int, instructions: str = "") -> None:
                 raise WorkshopError("This task's sandbox is gone, so it can't be continued. Start a new task instead.")
             request = task.request
             sandbox = Sandbox(task_id, Path(task.sandbox_path), task.branch, task.base_commit)
-            opening = _continue_prompt(sandbox, request, task.error, task.checks, instructions)
+            opening = _continue_prompt(sandbox, request, task.error, task.checks, instructions,
+                                       _plan_from_steps(task.steps))
             if instructions:
                 task.request = f"{request}\n\nFollow-up: {instructions}"
             task.status, task.error, task.finished_at = "running", None, None
@@ -942,11 +1145,7 @@ async def _update(task_id: int, sandbox: Sandbox, request: str, clashes: list[st
                      "Checking the combined version.\n" + check_report(checks))
         if checks["ok"]:
             _save(task_id, status="checking", checks=json.dumps(checks, ensure_ascii=False))
-            try:
-                sandbox.screenshot("home", "after-home")
-                _append(task_id, "screenshots", {"name": "after-home", "label": "After"})
-            except WorkshopError as error:
-                logger.info("No after screenshot: %s", error)
+            await asyncio.to_thread(_after_screenshot, task_id, sandbox)
             head = git(["rev-parse", "HEAD"], sandbox.path).strip()
             _save(task_id, status="ready", result_commit=head, finished_at=datetime.now(timezone.utc))
             return

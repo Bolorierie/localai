@@ -14,9 +14,6 @@ function stored(): boolean {
 }
 
 function snapshot(): boolean {
-  // The Workshop screenshots the app in a headless browser. Koi in random spots
-  // would make every before/after pair look different, so they stay away there.
-  if (/headless/i.test(navigator.userAgent)) return false;
   return chosen ?? stored();
 }
 
