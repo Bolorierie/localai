@@ -161,8 +161,8 @@ export function Home({ model, local, connection, onAsk, onDraft, onOpenConversat
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex max-w-4xl flex-col gap-8 px-4 py-6 md:py-10">
+    <div data-pond className="min-h-0 flex-1 overflow-y-auto">
+      <div data-pond className="mx-auto flex max-w-4xl flex-col gap-8 px-4 py-6 md:py-10">
         <section className="relative overflow-hidden rounded-2xl border border-line bg-panel px-6 py-7 md:px-8 md:py-9">
           <div aria-hidden="true" className="pointer-events-none absolute -right-24 -top-28 size-80 rounded-full bg-accent/20 blur-3xl" />
           <div aria-hidden="true" className="pointer-events-none absolute -bottom-32 left-6 size-72 rounded-full bg-violet/15 blur-3xl" />

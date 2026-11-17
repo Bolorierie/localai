@@ -5,6 +5,7 @@ import { ChatHeader } from "@/components/ChatHeader";
 import { ChatInput } from "@/components/ChatInput";
 import { ChatWindow } from "@/components/ChatWindow";
 import { Home } from "@/components/Home";
+import { KoiPond } from "@/components/KoiPond";
 import { PhotosPage } from "@/components/PhotosPage";
 import { SettingsDialog } from "@/components/SettingsDialog";
 import { Sidebar } from "@/components/Sidebar";
@@ -12,6 +13,7 @@ import { WorkshopPage } from "@/components/WorkshopPage";
 import { useAiSettings } from "@/hooks/useAiSettings";
 import { useChat } from "@/hooks/useChat";
 import { useHealth } from "@/hooks/useHealth";
+import { useKoiPond } from "@/hooks/useKoiPond";
 import { formatModel } from "@/lib/format";
 
 type View = "chat" | "photos" | "workshop";
@@ -23,6 +25,7 @@ export default function Page() {
   const [view, setView] = useState<View>("chat");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const koiPond = useKoiPond();
 
   // Links like /?view=photos or /?chat=latest (the Workshop's screenshots use them).
   const wantsLatestChat = useRef(false);
@@ -61,6 +64,7 @@ export default function Page() {
 
   return (
     <div className="flex h-dvh overflow-hidden">
+      {koiPond && <KoiPond />}
       <Sidebar
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
@@ -94,7 +98,7 @@ export default function Page() {
         }}
       />
 
-      <main className="flex min-w-0 flex-1 flex-col">
+      <main data-pond className="flex min-w-0 flex-1 flex-col">
         <ChatHeader title={title} model={model} local={local} ai={ai} onOpenSidebar={() => setSidebarOpen(true)} />
         {view === "photos" ? (
           <PhotosPage />
