@@ -319,8 +319,10 @@ class Preview:
         deadline = time.time() + 180
         while time.time() < deadline:
             try:
-                if httpx.get(f"http://localhost:{PREVIEW_PORT}/", timeout=90).status_code == 200:
-                    return
+                # Any answer means it's up (the first request also waits for the page to compile). An error
+                # page is still worth a screenshot: it shows what broke.
+                httpx.get(f"http://localhost:{PREVIEW_PORT}/", timeout=90)
+                return
             except httpx.HTTPError:
                 pass
             time.sleep(1)
@@ -406,7 +408,42 @@ How to work:
 3. Run ws_check after changing code and fix every error it reports.
 4. For visual changes, use ws_screenshot to look at the result and improve it.
 5. When the task is done and ws_check passes, reply with a short summary of what you changed and why. That reply ends the task.
+Never stop to announce what you will do next ("Let me write the file:"): do it with the tools right away. A reply without a tool call means you are finished.
 Write the summary in the language of the task."""
+
+MAX_FIX_ROUNDS = 3  # times failing checks are sent back to the model before giving up
+MAX_NUDGES = 2  # times the model is reminded to act instead of describing what it will do
+
+NUDGE_MESSAGE = (
+    "You described more work but did not do it. Do it now with the tools (for example ws_write_file or "
+    "ws_edit_file). Only reply without a tool call when everything is finished and ws_check passes."
+)
+FIX_MESSAGE = (
+    "The checks failed, so the task is not finished yet (fix round {round} of {total}). Fix these errors with "
+    "the tools, run ws_check, and only reply with a summary when it passes.\n\n{errors}"
+)
+
+_UNFINISHED = re.compile(
+    r"\b(let me|let's|i will|i'll|i am going to|i'm going to|next,? i|now i)\b", re.IGNORECASE
+)
+
+
+def looks_unfinished(text: str) -> bool:
+    """A reply that announces more work ("Let me write the complete file:") instead of finishing."""
+    tail = text.strip()[-240:]
+    return not tail or tail.endswith(":") or bool(_UNFINISHED.search(tail))
+
+
+def check_report(result: dict[str, Any]) -> str:
+    """The failing parts of a checks result, for the model to fix."""
+    if result["ok"]:
+        return "All checks passed: TypeScript and the backend tests."
+    parts = []
+    if not result["typescript"]["ok"]:
+        parts.append("TypeScript errors:\n" + result["typescript"]["output"][-2500:])
+    if not result["tests"]["ok"]:
+        parts.append("Test failures:\n" + result["tests"]["output"][-2500:])
+    return "\n\n".join(parts)
 
 
 # --------------------------------------------------
@@ -437,9 +474,34 @@ def _append(task_id: int, field: str, item: dict) -> None:
         if task is None:
             return
         items = json.loads(getattr(task, field) or "[]")
+        if field == "screenshots":  # a newer screenshot with the same name replaces the old one
+            items = [i for i in items if i.get("name") != item.get("name")]
         items.append(item)
         setattr(task, field, json.dumps(items, ensure_ascii=False))
         session.commit()
+
+
+def _record_step(task_id: int, name: str, args: dict[str, Any], ok: bool, output: str) -> None:
+    _append(task_id, "steps", {
+        "tool_name": name,
+        "arguments": {k: v for k, v in args.items() if k not in ("content", "target", "replacement")},
+        "ok": ok,
+        "output": output[:3000],
+        "photos": [],
+    })
+
+
+def _restore_generated(sandbox: Sandbox) -> None:
+    """Put back files Next.js rewrites by itself (from the commit, not the index), so they never count as changes."""
+    for generated in GENERATED_FILES:
+        git(["checkout", "HEAD", "--", generated], sandbox.path, check=False)
+
+
+def _has_changes(sandbox: Sandbox) -> bool:
+    """Whether the files differ from the sandbox's starting commit. Stages everything (the commit does too)."""
+    _restore_generated(sandbox)
+    git(["add", "-A"], sandbox.path)
+    return bool(git(["diff", "--cached", "--name-only", "HEAD"], sandbox.path).strip())
 
 
 def _model_sees_images(provider: str, model: str) -> bool:
@@ -472,38 +534,34 @@ def _compact(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return compacted
 
 
-def _execute(sandbox: Sandbox, name: str, args: dict[str, Any], shot_number: int) -> tuple[bool, str, Path | None]:
+def _execute(
+    sandbox: Sandbox, name: str, args: dict[str, Any], shot_number: int
+) -> tuple[bool, str, Path | None, dict[str, Any] | None]:
+    """(ok, output for the model, screenshot or None, checks result when the tool was ws_check)."""
     try:
         if name == "ws_list_files":
-            return True, sandbox.list_files(str(args.get("dir") or ".")), None
+            return True, sandbox.list_files(str(args.get("dir") or ".")), None, None
         if name == "ws_read_file":
-            return True, sandbox.read_file(str(args.get("path", "")), args.get("start_line"), args.get("end_line")), None
+            return True, sandbox.read_file(str(args.get("path", "")), args.get("start_line"), args.get("end_line")), None, None
         if name == "ws_search":
-            return True, sandbox.search(str(args.get("query", "")), str(args.get("dir") or ".")), None
+            return True, sandbox.search(str(args.get("query", "")), str(args.get("dir") or ".")), None, None
         if name == "ws_edit_file":
             return True, sandbox.edit_file(str(args.get("path", "")), str(args.get("target", "")),
-                                           str(args.get("replacement", ""))), None
+                                           str(args.get("replacement", ""))), None, None
         if name == "ws_write_file":
-            return True, sandbox.write_file(str(args.get("path", "")), str(args.get("content", ""))), None
+            return True, sandbox.write_file(str(args.get("path", "")), str(args.get("content", ""))), None, None
         if name == "ws_check":
             result = sandbox.run_checks()
-            if result["ok"]:
-                return True, "All checks passed: TypeScript and the backend tests.", None
-            parts = []
-            if not result["typescript"]["ok"]:
-                parts.append("TypeScript errors:\n" + result["typescript"]["output"][-2500:])
-            if not result["tests"]["ok"]:
-                parts.append("Test failures:\n" + result["tests"]["output"][-2500:])
-            return False, "\n\n".join(parts), None
+            return result["ok"], check_report(result), None, result
         if name == "ws_screenshot":
             view = str(args.get("view") or "home")
             path = sandbox.screenshot(view, f"step-{shot_number}-{view}")
-            return True, f"Screenshot of the {view} view taken.", path
-        return False, f"Unknown tool: {name}", None
+            return True, f"Screenshot of the {view} view taken.", path, None
+        return False, f"Unknown tool: {name}", None, None
     except WorkshopError as error:
-        return False, str(error), None
+        return False, str(error), None, None
     except (OSError, subprocess.SubprocessError, ValueError) as error:
-        return False, f"{name} failed: {error}", None
+        return False, f"{name} failed: {error}", None, None
 
 
 async def _complete(provider: str, model: str, messages: list[dict[str, Any]], tools: list[dict]) -> dict[str, Any]:
@@ -519,45 +577,77 @@ async def _complete(provider: str, model: str, messages: list[dict[str, Any]], t
     return reply
 
 
-async def _run(task_id: int, sandbox: Sandbox, request: str, stop: threading.Event) -> None:
+async def _run(
+    task_id: int, sandbox: Sandbox, request: str, opening: str, stop: threading.Event, before_shot: bool
+) -> None:
+    """request: the user's task (for the commit). opening: the first message to the model."""
     from . import agent
 
     provider, model = agent.current_choice()
     sees_images = _model_sees_images(provider, model)
     _save(task_id, provider=provider, model=model)
 
-    try:  # how it looks before any change
-        sandbox.screenshot("home", "before-home")
-        _append(task_id, "screenshots", {"name": "before-home", "label": "Before"})
-    except WorkshopError as error:
-        logger.info("No before screenshot: %s", error)
+    if before_shot:
+        try:  # how it looks before any change
+            sandbox.screenshot("home", "before-home")
+            _append(task_id, "screenshots", {"name": "before-home", "label": "Before"})
+        except WorkshopError as error:
+            logger.info("No before screenshot: %s", error)
 
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": request},
+        {"role": "user", "content": opening},
     ]
     summary = ""
-    shots = 0
+    shots = len(list(sandbox.shots_dir.glob("step-*.png"))) if sandbox.shots_dir.exists() else 0
+    last_checks: dict[str, Any] | None = None
+    edited_since_check = True
+    fix_rounds = 0
+    nudges = 0
     for _ in range(MAX_STEPS):
         if stop.is_set():
             break
         reply = await _complete(provider, model, messages, TOOLS)
         _, text = agent.split_thinking(reply.get("content") or "")
         calls = reply.get("tool_calls") or []
-        if not calls:
-            summary = text.strip()
+
+        if not calls:  # the model says it is finished; make sure it really is
+            text = text.strip()
+            if looks_unfinished(text) and nudges < MAX_NUDGES:
+                nudges += 1
+                _record_step(task_id, "ws_nudge", {}, True,
+                             "The model described more work instead of doing it, so it was told to keep going.")
+                messages += [{"role": "assistant", "content": text}, {"role": "user", "content": NUDGE_MESSAGE}]
+                continue
+            if await asyncio.to_thread(_has_changes, sandbox):
+                if last_checks is None or edited_since_check:
+                    last_checks = await asyncio.to_thread(sandbox.run_checks)
+                    edited_since_check = False
+                    _record_step(task_id, "ws_check", {"automatic": True}, last_checks["ok"],
+                                 "Automatic check before finishing.\n" + check_report(last_checks))
+                if not last_checks["ok"] and fix_rounds < MAX_FIX_ROUNDS:
+                    fix_rounds += 1
+                    messages += [
+                        {"role": "assistant", "content": text},
+                        {"role": "user", "content": FIX_MESSAGE.format(
+                            round=fix_rounds, total=MAX_FIX_ROUNDS, errors=check_report(last_checks))},
+                    ]
+                    continue
+            summary = text
             break
+
         messages.append({"role": "assistant", "content": text, "tool_calls": calls})
         for call in calls:
             if stop.is_set():
                 break
             name, args = agent.parse_tool_call(call)
             shots += name == "ws_screenshot"
-            ok, output, image = await asyncio.to_thread(_execute, sandbox, name, args, shots)
-            _append(task_id, "steps", {
-                "tool_name": name, "arguments": {k: v for k, v in args.items() if k not in ("content", "target", "replacement")},
-                "ok": ok, "output": output[:3000], "photos": [],
-            })
+            ok, output, image, checks_result = await asyncio.to_thread(_execute, sandbox, name, args, shots)
+            if ok and name in ("ws_edit_file", "ws_write_file"):
+                edited_since_check = True
+            if checks_result is not None:
+                last_checks, edited_since_check = checks_result, False
+            _record_step(task_id, name, args, ok, output)
             messages.append({"role": "tool", "tool_name": name, "tool_call_id": call.get("id"), "content": output[:8000]})
             if image is not None:
                 _append(task_id, "screenshots", {"name": image.stem, "label": f"Step {shots}"})
@@ -575,13 +665,12 @@ async def _run(task_id: int, sandbox: Sandbox, request: str, stop: threading.Eve
         return
 
     _save(task_id, status="checking", summary=summary)
-    for generated in GENERATED_FILES:
-        git(["checkout", "--", generated], sandbox.path, check=False)
-    if not git(["status", "--porcelain"], sandbox.path).strip():
+    if not await asyncio.to_thread(_has_changes, sandbox):
         _save(task_id, status="failed", error="The model did not change any files.", finished_at=datetime.now(timezone.utc))
         return
 
-    checks = await asyncio.to_thread(sandbox.run_checks)
+    # Reuse the last result when nothing was edited since.
+    checks = last_checks if last_checks is not None and not edited_since_check else await asyncio.to_thread(sandbox.run_checks)
     _save(task_id, checks=json.dumps(checks, ensure_ascii=False))
     try:
         sandbox.screenshot("home", "after-home")
@@ -590,23 +679,27 @@ async def _run(task_id: int, sandbox: Sandbox, request: str, stop: threading.Eve
         logger.info("No after screenshot: %s", error)
 
     if not checks["ok"]:
-        _save(task_id, status="failed", error="The checks did not pass, so nothing was committed.",
+        rounds = f" even after {fix_rounds} fix round{'s' if fix_rounds != 1 else ''}" if fix_rounds else ""
+        _save(task_id, status="failed",
+              error=f"The checks did not pass{rounds}, so nothing was committed. Continue lets it keep working on it.",
               finished_at=datetime.now(timezone.utc))
         return
 
     title = _title(request)
-    for generated in GENERATED_FILES:  # the checks and screenshots may have rewritten them again
-        git(["checkout", "--", generated], sandbox.path, check=False)
-    git(["add", "-A"], sandbox.path)
+    if not _has_changes(sandbox):  # also puts back generated files the checks and screenshots rewrote
+        _save(task_id, status="failed", error="The model did not change any files.", finished_at=datetime.now(timezone.utc))
+        return
     git([*AUTHOR, "commit", "-q", "-m", f"Workshop: {title}", "-m", summary or "No summary.",
          "-m", f"Requested in the app: {request[:500]}"], sandbox.path)
     head = git(["rev-parse", "HEAD"], sandbox.path).strip()
     _save(task_id, status="ready", result_commit=head, finished_at=datetime.now(timezone.utc))
 
 
-def _worker(task_id: int, sandbox: Sandbox, request: str, stop: threading.Event) -> None:
+def _worker(
+    task_id: int, sandbox: Sandbox, request: str, opening: str, stop: threading.Event, before_shot: bool
+) -> None:
     try:
-        asyncio.run(_run(task_id, sandbox, request, stop))
+        asyncio.run(_run(task_id, sandbox, request, opening, stop, before_shot))
     except Exception as error:  # noqa: BLE001 - report every failure on the task
         logger.exception("Workshop task %s failed", task_id)
         message = str(error) or type(error).__name__
@@ -644,9 +737,72 @@ def start_task(request: str) -> int:
         _save(task_id, branch=sandbox.branch, sandbox_path=str(sandbox.path), base_commit=sandbox.base_commit)
         stop = threading.Event()
         _running[task_id] = stop
-    threading.Thread(target=_worker, args=(task_id, sandbox, request, stop), name=f"workshop-{task_id}",
+    threading.Thread(target=_worker, args=(task_id, sandbox, request, request, stop, True), name=f"workshop-{task_id}",
                      daemon=True).start()
     return task_id
+
+
+def can_continue(task: WorkshopTask) -> bool:
+    # Not checking _running here: a failed or stopped run is over, even while its cleanup takes a moment,
+    # and the page stops refreshing once the status is final.
+    return (
+        task.status in ("failed", "stopped")
+        and bool(task.sandbox_path and task.branch and task.base_commit)
+        and Path(task.sandbox_path).exists()
+    )
+
+
+def _continue_prompt(sandbox: Sandbox, request: str, error: str | None, checks_json: str | None,
+                     instructions: str) -> str:
+    _has_changes(sandbox)  # stages the work so far, without files Next.js rewrote
+    stat = git(["diff", "--cached", "--stat", sandbox.base_commit], sandbox.path).strip()
+    patch = git(["diff", "--cached", sandbox.base_commit], sandbox.path)
+    if len(patch) > 6000:
+        patch = patch[:6000] + "\n[... rest of the diff not shown ...]"
+    problems = ""
+    if checks_json:
+        checks = json.loads(checks_json)
+        if not checks.get("ok"):
+            problems = check_report(checks)
+    if not problems:
+        problems = error or "It was stopped before it finished."
+    extra = f"\n\nExtra instructions from the user: {instructions}" if instructions else ""
+    return (
+        f"Task: {request}\n\n"
+        "You already worked on this task in this sandbox, but it is not finished. Your earlier conversation is "
+        "not remembered, so read the files you need again before changing them.\n\n"
+        f"Your changes so far:\n{stat or '(no changes yet)'}\n\n{patch}\n\n"
+        f"What went wrong last time:\n{problems}{extra}\n\n"
+        "Continue the task: fix what is broken, run ws_check, and reply with a short summary when it passes."
+    )
+
+
+def continue_task(task_id: int, instructions: str = "") -> None:
+    """Pick up a failed or stopped task in its own sandbox, with what went wrong and any extra instructions."""
+    instructions = " ".join(instructions.split())[:2000]
+    with _run_lock:
+        if task_id in _running:
+            raise WorkshopError("This task is still finishing up. Try again in a moment.")
+        if _running:
+            raise WorkshopError("Another Workshop task is still running. Wait for it or stop it first.")
+        with SessionLocal() as session:
+            task = _get(session, task_id)
+            if task.status not in ("failed", "stopped"):
+                raise WorkshopError("Only a failed or stopped task can be continued.")
+            if not can_continue(task):
+                raise WorkshopError("This task's sandbox is gone, so it can't be continued. Start a new task instead.")
+            request = task.request
+            sandbox = Sandbox(task_id, Path(task.sandbox_path), task.branch, task.base_commit)
+            opening = _continue_prompt(sandbox, request, task.error, task.checks, instructions)
+            if instructions:
+                task.request = f"{request}\n\nFollow-up: {instructions}"
+            task.status, task.error, task.finished_at = "running", None, None
+            session.commit()
+            full_request = task.request
+        stop = threading.Event()
+        _running[task_id] = stop
+    threading.Thread(target=_worker, args=(task_id, sandbox, full_request, opening, stop, False),
+                     name=f"workshop-{task_id}", daemon=True).start()
 
 
 def stop_task(task_id: int) -> None:

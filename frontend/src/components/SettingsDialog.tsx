@@ -1,8 +1,9 @@
 "use client";
 
-import { Cloud, Cpu, ExternalLink, Globe, KeyRound, LoaderCircle, RefreshCw, TriangleAlert, X } from "lucide-react";
+import { Cloud, Cpu, ExternalLink, Fish, Globe, KeyRound, LoaderCircle, RefreshCw, TriangleAlert, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { AiSettings } from "@/hooks/useAiSettings";
+import { setKoiPond, useKoiPond } from "@/hooks/useKoiPond";
 import { API_BASE_URL } from "@/lib/api";
 import type { Connection } from "@/lib/types";
 import { ConnectionStatus } from "./ConnectionStatus";
@@ -127,6 +128,7 @@ function GoogleKey({ ai }: { ai: AiSettings }) {
 export function SettingsDialog({ open, onClose, model, local, connection, onRecheck, ai }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
   const settings = ai.settings;
+  const koiPond = useKoiPond();
 
   useEffect(() => {
     const dialog = ref.current;
@@ -216,6 +218,18 @@ export function SettingsDialog({ open, onClose, model, local, connection, onRech
             onChange={(value) => void ai.setInternet(value)}
             label="Allow internet"
           />
+        </div>
+      </Section>
+
+      <Section icon={<Fish size={15} className="text-warn" />} title="Appearance">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <p className="font-medium">Koi pond</p>
+            <p className="mt-1 text-xs leading-relaxed text-mute">
+              Koi swim slowly behind your chats. Click an empty spot to feed them.
+            </p>
+          </div>
+          <Switch checked={koiPond} onChange={setKoiPond} label="Koi pond background" />
         </div>
       </Section>
 

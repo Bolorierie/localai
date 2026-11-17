@@ -32,7 +32,7 @@ export function ChatInput({ value, onChange, onSubmit, onStop, sending, disabled
   }
 
   return (
-    <div className="border-t border-line bg-bg px-4 pb-4 pt-3">
+    <div className="border-t border-line bg-bg/80 px-4 pb-4 pt-3 backdrop-blur-sm">
       <div className="mx-auto max-w-3xl">
         <div className="flex items-end gap-2 rounded-lg border border-line bg-panel p-2 focus-within:border-accent/60">
           <textarea

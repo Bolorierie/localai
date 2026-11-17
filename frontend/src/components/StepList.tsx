@@ -23,6 +23,7 @@ const LABELS: Record<string, string> = {
   ws_write_file: "Write",
   ws_check: "Run checks",
   ws_screenshot: "Screenshot",
+  ws_nudge: "Told to keep going",
 };
 
 /** What a step worked on: a file or folder, or for photo search the place and dates. */
@@ -30,6 +31,7 @@ function stepTarget(args: Record<string, unknown>): string | null {
   const value = args.path ?? args.directory ?? args.source_dir ?? args.url ?? args.dir ?? args.view;
   if (typeof value === "string" && value.trim()) return value;
   if (typeof args.query === "string" && args.query.trim()) return `“${args.query}”`;
+  if (args.automatic === true) return "automatic, before finishing";
   const filters = [
     args.person,
     args.place,

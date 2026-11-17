@@ -25,6 +25,11 @@ def png_bytes():
     return buffer.getvalue()
 
 
+PASS = {"ok": True, "typescript": {"ok": True, "output": "No type errors."}, "tests": {"ok": True, "output": "1 passed"}}
+FAIL = {"ok": False, "typescript": {"ok": False, "output": "page.tsx(1,1): error TS2304: Cannot find name 'isLight'."},
+        "tests": {"ok": True, "output": "1 passed"}}
+
+
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     root = tmp_path / "project"
@@ -32,6 +37,7 @@ def project(tmp_path, monkeypatch):
     (root / "backend").mkdir()
     (root / "tests").mkdir()
     (root / "frontend/src/page.tsx").write_text('export const title = "Hello";\n', encoding="utf-8")
+    (root / "frontend/next-env.d.ts").write_text('/// <reference types="next" />\n', encoding="utf-8")
     (root / "backend/tools.py").write_text("SAFE = True\n", encoding="utf-8")
     (root / "tests/test_app.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
     (root / ".gitignore").write_text("node_modules/\n.next/\n", encoding="utf-8")
@@ -43,11 +49,15 @@ def project(tmp_path, monkeypatch):
 
     monkeypatch.setattr(workshop, "PROJECT_ROOT", root)
     monkeypatch.setattr(workshop, "SANDBOX_ROOT", tmp_path / "sandboxes")
-    checks = {"result": {"ok": True, "typescript": {"ok": True, "output": "No type errors."},
-                         "tests": {"ok": True, "output": "1 passed"}}}
-    monkeypatch.setattr(workshop.Sandbox, "run_checks", lambda self: checks["result"])
+    # run_checks answers from "queue" first, then "result" for every later call.
+    checks = {"result": PASS, "queue": []}
+    monkeypatch.setattr(workshop.Sandbox, "run_checks",
+                        lambda self: checks["queue"].pop(0) if checks["queue"] else checks["result"])
 
     def fake_screenshot(self, view, name):
+        # Like the real preview, Next.js rewrites a generated file while it runs.
+        with open(self.path / "frontend/next-env.d.ts", "a", encoding="utf-8") as generated:
+            generated.write('import "./.next/dev/types/routes.d.ts";\n')
         self.shots_dir.mkdir(parents=True, exist_ok=True)
         path = self.shots_dir / f"{name}.png"
         path.write_bytes(png_bytes())
@@ -120,10 +130,10 @@ def test_sandbox_rules(project):
         workshop.remove_sandbox_dir(sandbox.path)
 
 
-def test_failing_checks_are_not_committed(client, ollama, project):
+def test_failing_checks_are_not_committed(client, ollama, project, monkeypatch):
     _, checks = project
-    checks["result"] = {"ok": False, "typescript": {"ok": False, "output": "page.tsx(1,1): error TS1005"},
-                        "tests": {"ok": True, "output": "1 passed"}}
+    checks["result"] = FAIL
+    monkeypatch.setattr(workshop, "MAX_FIX_ROUNDS", 0)
 
     task = run_task(client, ollama)
 
@@ -132,6 +142,151 @@ def test_failing_checks_are_not_committed(client, ollama, project):
     assert task["checks"]["typescript"]["ok"] is False
     assert client.get(f"/workshop/tasks/{task['id']}/diff").json()["files"]  # still reviewable
     assert client.post(f"/workshop/tasks/{task['id']}/deploy").status_code == 409
+
+
+def user_messages(request):
+    return [m["content"] for m in request["messages"] if m["role"] == "user" and isinstance(m["content"], str)]
+
+
+def test_failing_checks_are_sent_back_until_fixed(client, ollama, project):
+    _, checks = project
+    checks["queue"] = [FAIL]  # the first check fails, later ones pass
+    script = [
+        tool_reply("ws_edit_file", path="frontend/src/page.tsx", target='"Hello"', replacement='"Hi there"'),
+        text_reply("Done."),
+        tool_reply("ws_edit_file", path="frontend/src/page.tsx", target='"Hi there"', replacement='"Hi again"'),
+        text_reply("Fixed the type error."),
+    ]
+
+    task = run_task(client, ollama, script=script)
+
+    assert task["status"] == "ready", task
+    assert task["summary"] == "Fixed the type error."
+    assert any("fix round 1 of 3" in m and "isLight" in m for m in user_messages(ollama.requests[2]))
+    automatic = [s for s in task["steps"] if s["arguments"].get("automatic")]
+    assert [s["ok"] for s in automatic] == [False, True]
+
+
+def test_announcing_work_without_doing_it_gets_a_nudge(client, ollama, project):
+    script = [
+        tool_reply("ws_edit_file", path="frontend/src/page.tsx", target='"Hello"', replacement='"Hi there"'),
+        text_reply("The file is incomplete. Let me write a complete file with the toggle:"),
+        tool_reply("ws_check"),
+        text_reply("All done: the title now says Hi there."),
+    ]
+
+    task = run_task(client, ollama, script=script)
+
+    assert task["status"] == "ready", task
+    assert [s["tool_name"] for s in task["steps"]] == ["ws_edit_file", "ws_nudge", "ws_check"]
+    assert workshop.NUDGE_MESSAGE in user_messages(ollama.requests[2])
+
+
+def test_gives_up_after_the_fix_rounds(client, ollama, project):
+    _, checks = project
+    checks["result"] = FAIL
+    script = [tool_reply("ws_edit_file", path="frontend/src/page.tsx", target='"Hello"', replacement='"Hi"')]
+    script += [text_reply("Done.")] * (workshop.MAX_FIX_ROUNDS + 1)
+
+    task = run_task(client, ollama, script=script)
+
+    assert task["status"] == "failed"
+    assert "even after 3 fix rounds" in task["error"]
+    assert len(ollama.requests) == 1 + workshop.MAX_FIX_ROUNDS + 1
+    assert len([s for s in task["steps"] if s["arguments"].get("automatic")]) == 1  # nothing edited, no re-check
+    assert task["can_continue"] is True
+
+
+@pytest.mark.parametrize(("text", "unfinished"), [
+    ("Let me write a complete file with the theme toggle integrated:", True),
+    ("Now I'll update SettingsDialog.tsx.", True),
+    ("Next, I will run the checks", True),
+    ("", True),
+    ("Made the send button round. The checks pass.", False),
+    ("Changed the title to Hi there and checked it.", False),
+])
+def test_looks_unfinished(text, unfinished):
+    assert workshop.looks_unfinished(text) is unfinished
+
+
+def test_continue_keeps_the_work_and_adds_instructions(client, ollama, project, monkeypatch):
+    root, checks = project
+    checks["result"] = FAIL
+    monkeypatch.setattr(workshop, "MAX_FIX_ROUNDS", 0)
+    first = run_task(client, ollama)
+    assert first["status"] == "failed" and first["can_continue"] is True
+    first_requests = len(ollama.requests)
+
+    checks["result"] = PASS
+    ollama.queue(
+        tool_reply("ws_edit_file", path="frontend/src/page.tsx", target='"Hi there"', replacement='"Hello again"'),
+        text_reply("Fixed it and used the new words."),
+    )
+    response = client.post(f"/workshop/tasks/{first['id']}/continue", json={"instructions": "Use the words Hello again"})
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "running"
+    assert workshop.wait_until_idle()
+
+    task = client.get(f"/workshop/tasks/{first['id']}").json()
+    assert task["status"] == "ready", task
+    assert task["request"].endswith("Follow-up: Use the words Hello again")
+    opening = user_messages(ollama.requests[first_requests])[0]
+    assert "Your changes so far" in opening and "frontend/src/page.tsx" in opening
+    assert '+export const title = "Hi there";' in opening  # the earlier edit is still there
+    assert "isLight" in opening  # what went wrong
+    assert "Extra instructions from the user: Use the words Hello again" in opening
+    assert len(task["steps"]) == len(first["steps"]) + 1 + 1  # earlier steps kept, plus the edit and the auto check
+    assert len({s["name"] for s in task["screenshots"]}) == len(task["screenshots"])  # no duplicates
+    assert '"Hello again"' in git(root, "show", f"{task['branch']}:frontend/src/page.tsx")
+
+
+def test_files_next_rewrites_are_never_committed(client, ollama, project):
+    root, _ = project
+
+    task = run_task(client, ollama)
+
+    assert task["status"] == "ready"
+    changed = git(root, "diff", "--name-only", f"{task['branch']}~1", task["branch"]).split()
+    assert changed == ["frontend/src/page.tsx"]
+
+
+def test_continue_that_undoes_everything_reports_no_change(client, ollama, project, monkeypatch):
+    _, checks = project
+    checks["result"] = FAIL
+    monkeypatch.setattr(workshop, "MAX_FIX_ROUNDS", 0)
+    first = run_task(client, ollama)
+    checks["result"] = PASS
+    ollama.queue(
+        tool_reply("ws_edit_file", path="frontend/src/page.tsx", target='"Hi there"', replacement='"Hello"'),
+        text_reply("Put it back the way it was."),
+    )
+
+    client.post(f"/workshop/tasks/{first['id']}/continue", json={})
+    assert workshop.wait_until_idle()
+
+    task = client.get(f"/workshop/tasks/{first['id']}").json()
+    assert task["status"] == "failed"
+    assert task["error"] == "The model did not change any files."
+
+
+def test_can_continue_is_true_as_soon_as_the_task_has_failed(project, monkeypatch):
+    sandbox = workshop.create_sandbox(950, "race")
+    try:
+        task = workshop.WorkshopTask(id=950, status="failed", sandbox_path=str(sandbox.path),
+                                     branch=sandbox.branch, base_commit=sandbox.base_commit)
+        monkeypatch.setitem(workshop._running, 950, None)  # its cleanup is still running
+        assert workshop.can_continue(task) is True
+    finally:
+        workshop.remove_sandbox_dir(sandbox.path)
+
+
+def test_continue_only_for_failed_tasks_with_a_sandbox(client, ollama, project):
+    ready = run_task(client, ollama)
+    assert client.post(f"/workshop/tasks/{ready['id']}/continue", json={}).status_code == 409
+
+    client.post(f"/workshop/tasks/{ready['id']}/discard")
+    gone = client.post(f"/workshop/tasks/{ready['id']}/continue", json={})
+    assert gone.status_code == 409
 
 
 def test_no_change_is_not_a_success(client, ollama, project):

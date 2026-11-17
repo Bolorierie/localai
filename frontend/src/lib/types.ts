@@ -194,6 +194,8 @@ export interface WorkshopTask extends WorkshopTaskSummary {
   steps: Step[];
   checks: { ok: boolean; typescript: WorkshopCheck; tests: WorkshopCheck } | null;
   screenshots: { name: string; label: string }[];
+  /** Failed or stopped, and its sandbox still exists. */
+  can_continue: boolean;
 }
 
 export interface WorkshopOverview {

@@ -470,6 +470,7 @@ function parseWorkshopTask(value: unknown): WorkshopTask {
     screenshots: Array.isArray(v.screenshots)
       ? v.screenshots.filter(isRecord).map((s) => ({ name: String(s.name ?? ""), label: String(s.label ?? "") }))
       : [],
+    can_continue: v.can_continue === true,
   };
 }
 
@@ -497,6 +498,10 @@ export const getWorkshopDiff = (id: number) =>
       patch: typeof value.patch === "string" ? value.patch : "",
     };
   });
+
+/** Keep working on a failed or stopped task, in the same sandbox, with optional extra instructions. */
+export const continueWorkshopTask = (id: number, instructions: string) =>
+  request(`/workshop/tasks/${id}/continue`, parseWorkshopTask, { method: "POST", body: { instructions } });
 
 /** stop, deploy (merge into the app), rollback (revert a deploy) or discard (delete the sandbox). */
 export const workshopAction = (id: number, action: "stop" | "deploy" | "rollback" | "discard") =>
