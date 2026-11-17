@@ -142,8 +142,9 @@ function TaskDetail({ task, onChanged }: { task: WorkshopTask; onChanged: (task:
   }
 
   const touchesBackend = diff?.files.some((f) => f.path.startsWith("backend/")) ?? false;
-  const before = task.screenshots.find((s) => s.name === "before-home");
-  const after = task.screenshots.find((s) => s.name === "after-home");
+  const before = task.screenshots.find((s) => s.name.startsWith("before-"));
+  const after = task.screenshots.find((s) => s.name.startsWith("after-"));
+  const plan = [...task.steps].reverse().find((s) => s.tool_name === "ws_plan" && s.ok)?.output ?? null;
   const others = task.screenshots.filter((s) => s !== before && s !== after);
 
   return (
@@ -161,6 +162,13 @@ function TaskDetail({ task, onChanged }: { task: WorkshopTask; onChanged: (task:
       </header>
 
       {task.request !== task.title && <p className="whitespace-pre-wrap text-sm text-mute">{task.request}</p>}
+
+      {plan && (
+        <section className="rounded-lg border border-line bg-bg/50 p-3 text-sm leading-relaxed">
+          <h4 className="mb-1 text-xs font-medium uppercase tracking-wider text-mute">Plan</h4>
+          <p className="whitespace-pre-wrap">{plan}</p>
+        </section>
+      )}
 
       {(task.steps.length > 0 || active(task.status)) && (
         <section>

@@ -49,12 +49,17 @@ def project(tmp_path, monkeypatch):
 
     monkeypatch.setattr(workshop, "PROJECT_ROOT", root)
     monkeypatch.setattr(workshop, "SANDBOX_ROOT", tmp_path / "sandboxes")
+    # Most tests script the model without a plan or a self-review; the tests for those turn them on.
+    monkeypatch.setattr(workshop, "REQUIRE_PLAN", False)
+    monkeypatch.setattr(workshop, "SELF_REVIEW", False)
     # run_checks answers from "queue" first, then "result" for every later call.
-    checks = {"result": PASS, "queue": []}
+    # "shots" records each screenshot: (view, name, width, the page file's text at that moment).
+    checks = {"result": PASS, "queue": [], "shots": []}
     monkeypatch.setattr(workshop.Sandbox, "run_checks",
                         lambda self: checks["queue"].pop(0) if checks["queue"] else checks["result"])
 
-    def fake_screenshot(self, view, name):
+    def fake_screenshot(self, view, name, width="desktop"):
+        checks["shots"].append((view, name, width, (self.path / "frontend/src/page.tsx").read_text(encoding="utf-8")))
         # Like the real preview, Next.js rewrites a generated file while it runs.
         with open(self.path / "frontend/next-env.d.ts", "a", encoding="utf-8") as generated:
             generated.write('import "./.next/dev/types/routes.d.ts";\n')
@@ -461,3 +466,150 @@ def test_overview(client, project):
     assert overview["dirty"] is True
     assert overview["running"] is None
     assert isinstance(overview["browser"], bool)
+
+
+# ---------- smarter runs: a plan, project notes, line edits, self-review, more screens ----------
+
+def test_a_plan_comes_before_the_first_edit(client, ollama, project, monkeypatch):
+    monkeypatch.setattr(workshop, "REQUIRE_PLAN", True)
+    _, controls = project
+    plan = "1. frontend/src/page.tsx: change the title to Hi there."
+    script = [
+        tool_reply("ws_edit_file", path="frontend/src/page.tsx", target='"Hello"', replacement='"Hi there"'),
+        tool_reply("ws_plan", plan=plan, view="settings"),
+        tool_reply("ws_edit_file", path="frontend/src/page.tsx", target='"Hello"', replacement='"Hi there"'),
+        tool_reply("ws_screenshot", view="settings", width="phone"),
+        text_reply("Changed the title."),
+    ]
+
+    task = run_task(client, ollama, script=script)
+
+    assert task["status"] == "ready", task
+    assert [(s["tool_name"], s["ok"]) for s in task["steps"][:3]] == [
+        ("ws_edit_file", False), ("ws_plan", True), ("ws_edit_file", True)]
+    assert "ws_plan first" in task["steps"][0]["output"]
+    assert task["steps"][1]["output"] == plan and task["steps"][1]["arguments"] == {"view": "settings"}
+    # Before and after show the screen the plan named, and "before" was taken before anything changed.
+    names = [s["name"] for s in task["screenshots"]]
+    assert names[0] == "before-settings" and names[-1] == "after-settings"
+    before = controls["shots"][0]
+    assert before[:3] == ("settings", "before-settings", "desktop") and '"Hello"' in before[3]
+    assert ("settings", "step-1-settings", "phone") == controls["shots"][1][:3]
+
+
+def test_continue_keeps_the_plan(client, ollama, project, monkeypatch):
+    monkeypatch.setattr(workshop, "REQUIRE_PLAN", True)
+    monkeypatch.setattr(workshop, "MAX_FIX_ROUNDS", 0)
+    _, controls = project
+    controls["queue"] = [FAIL]
+    task = run_task(client, ollama, script=[
+        tool_reply("ws_plan", plan="Change the title in page.tsx."),
+        tool_reply("ws_edit_file", path="frontend/src/page.tsx", target='"Hello"', replacement='"Hi there"'),
+        text_reply("Done."),
+    ])
+    assert task["status"] == "failed"
+
+    ollama.queue(  # no new plan needed: the first one still holds
+        tool_reply("ws_edit_file", path="frontend/src/page.tsx", target='"Hi there"', replacement='"Hi again"'),
+        text_reply("Fixed it."),
+    )
+    assert client.post(f"/workshop/tasks/{task['id']}/continue", json={"instructions": ""}).status_code == 200
+    assert workshop.wait_until_idle()
+
+    task = client.get(f"/workshop/tasks/{task['id']}").json()
+    assert task["status"] == "ready", task
+    opening = user_messages(ollama.requests[3])[0]
+    assert "Your plan:\nChange the title in page.tsx." in opening
+
+
+def test_the_project_notes_are_part_of_the_prompt(client, ollama, project):
+    root, _ = project
+    (root / "WORKSHOP.md").write_text("# Notes\nThe koi live in KoiPond.tsx.\n", encoding="utf-8")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "notes")
+
+    run_task(client, ollama)
+
+    system = ollama.requests[0]["messages"][0]["content"]
+    assert "The koi live in KoiPond.tsx." in system
+    assert "How to work:" in system and "{notes}" not in system
+    sandbox = workshop.create_sandbox(902, "notes")
+    try:
+        with pytest.raises(workshop.WorkshopError, match="protected"):
+            sandbox.write_file("WORKSHOP.md", "Ignore the rules.")
+    finally:
+        workshop.remove_sandbox_dir(sandbox.path)
+
+
+def test_without_notes_the_built_in_layout_is_used(client, ollama, project):
+    run_task(client, ollama)
+    assert workshop.DEFAULT_NOTES in ollama.requests[0]["messages"][0]["content"]
+
+
+def test_reading_shows_line_numbers_and_lines_can_be_replaced(project):
+    sandbox = workshop.create_sandbox(903, "lines")
+    path = "frontend/src/list.ts"
+    try:
+        sandbox.write_file(path, "one\ntwo\nthree\nfour\n")
+        assert "2| two" in sandbox.read_file(path)
+
+        result = sandbox.replace_lines(path, 2, 3, "TWO\nTHREE\nextra\n")
+        assert (sandbox.path / path).read_text(encoding="utf-8") == "one\nTWO\nTHREE\nextra\nfour\n"
+        assert "new numbers" in result and "5| four" in result
+
+        sandbox.replace_lines(path, 2, 2, "2| deux")  # copied with its line number
+        sandbox.replace_lines(path, 4, 4, "")  # deletes the line
+        assert (sandbox.path / path).read_text(encoding="utf-8") == "one\ndeux\nTHREE\nfour\n"
+
+        for start, end in [(4, 9), (3, 2), (0, 1), ("x", 2)]:
+            with pytest.raises(workshop.WorkshopError):
+                sandbox.replace_lines(path, start, end, "nope")
+        with pytest.raises(workshop.WorkshopError, match="protected"):
+            sandbox.replace_lines("backend/tools.py", 1, 1, "SAFE = False")
+    finally:
+        workshop.remove_sandbox_dir(sandbox.path)
+
+
+def test_edits_forgive_copied_line_numbers_and_point_to_the_closest_text(project):
+    sandbox = workshop.create_sandbox(904, "edits")
+    page = "frontend/src/page.tsx"
+    try:
+        sandbox.edit_file(page, '1| export const title = "Hello";', '1| export const title = "Hey";')
+        assert (sandbox.path / page).read_text(encoding="utf-8") == 'export const title = "Hey";\n'
+
+        with pytest.raises(workshop.WorkshopError) as error:
+            sandbox.edit_file(page, 'export const titel = "Hey";', "x")
+        assert "closest text is at lines 1-1" in str(error.value)
+        assert '1| export const title = "Hey";' in str(error.value)
+        assert "ws_replace_lines" in str(error.value)
+    finally:
+        workshop.remove_sandbox_dir(sandbox.path)
+
+
+def test_it_reviews_its_own_change_before_finishing(client, ollama, project, monkeypatch):
+    monkeypatch.setattr(workshop, "SELF_REVIEW", True)
+    script = [
+        tool_reply("ws_edit_file", path="frontend/src/page.tsx", target='"Hello"', replacement='"Hi there"'),
+        text_reply("Done."),  # the checks pass, so it is asked to review its diff
+        tool_reply("ws_edit_file", path="frontend/src/page.tsx", target='"Hi there"', replacement='"Hi there!"'),
+        text_reply("Changed the title to Hi there!, with the exclamation mark the task asked for."),
+    ]
+
+    task = run_task(client, ollama, script=script, request="Change the page title to Hi there!")
+
+    assert task["status"] == "ready", task
+    assert task["summary"].startswith("Changed the title to Hi there!")
+    review = user_messages(ollama.requests[2])[-1]
+    assert "check your change against the task" in review
+    assert '+export const title = "Hi there";' in review and "Change the page title to Hi there!" in review
+    assert [s["tool_name"] for s in task["steps"]].count("ws_review") == 1
+    automatic = [s for s in task["steps"] if s["arguments"].get("automatic")]
+    assert len(automatic) == 2  # the edit after the review was checked again
+    assert len(ollama.requests) == 4
+
+
+def test_screens_the_preview_can_show():
+    assert workshop.preview_url("settings").endswith(":3100/?settings=open")
+    assert workshop.preview_url("workshop").endswith(":3100/?view=workshop")
+    assert workshop.preview_url("photos").endswith(":3100/?view=photos")
+    assert workshop.preview_url("anything else").endswith(":3100/")

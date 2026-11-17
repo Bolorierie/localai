@@ -27,13 +27,14 @@ export default function Page() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const koiPond = useKoiPond();
 
-  // Links like /?view=photos or /?chat=latest (the Workshop's screenshots use them).
+  // Links like /?view=photos, /?chat=latest or /?settings=open (the Workshop's screenshots use them).
   const wantsLatestChat = useRef(false);
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const wanted = params.get("view");
     if (wanted === "photos" || wanted === "workshop") setView(wanted);
     wantsLatestChat.current = params.get("chat") === "latest";
+    if (params.get("settings") === "open") setSettingsOpen(true);
   }, []);
   useEffect(() => {
     if (wantsLatestChat.current && chat.conversations.length > 0) {

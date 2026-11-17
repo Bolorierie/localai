@@ -16,6 +16,10 @@ export function KoiPond() {
     const world = worldRef.current;
     const bokeh = bokehRef.current;
     if (!world || !bokeh) return;
+    // The Workshop screenshots the app in a headless browser. Koi in random spots would make every
+    // before/after pair look different, so the pond stays empty (and see-through) there; the switch
+    // in Settings still shows the real choice.
+    if (/headless/i.test(navigator.userAgent)) return;
     const pond = createPond(world, bokeh);
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
 
